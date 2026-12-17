@@ -69,7 +69,7 @@ export async function stopIdlePhones({ database, androidIdleMs, stop, clock = Da
     FROM phones p WHERE p.state = 'running' AND p.android_state != 'booting'
     AND COALESCE(p.last_activity_at, p.android_started_at, p.last_started_at) IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM phone_keeps k WHERE k.phone_id = p.id)
-    AND EXISTS (SELECT 1 FROM users u WHERE u.id = p.user_id AND u.refresh_cipher IS NOT NULL)`)).rows;
+    AND EXISTS (SELECT 1 FROM users u WHERE u.id = p.user_id AND u.blocked = 0 AND u.refresh_cipher IS NOT NULL)`)).rows;
   let stopped = 0;
   async function warn(phone: IdlePhone, start: number, stopAt: number) {
     await transaction(database, async queries => {

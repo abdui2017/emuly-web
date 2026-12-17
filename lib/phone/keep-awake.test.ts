@@ -65,6 +65,18 @@ async function world({ idleMin = 15, provider = 240 as number | null, kept = fal
   };
 }
 
+test("even a kept phone gets no ping while its owner is blocked", async () => {
+  const w = await world({ kept: true });
+  try {
+    await w.database.execute("UPDATE users SET blocked = 1");
+    await w.run(210, 210);
+    assert.deepEqual(w.pings, []);
+    await w.database.execute("UPDATE users SET blocked = 0");
+    await w.run(211, 211);
+    assert.deepEqual(w.pings, [211]);
+  } finally { w.database.close(); }
+});
+
 test("5 hours of steady use: pings at 210 and 420 min only", async () => {
   const w = await world();
   try { await w.run(0, 300, 10); assert.deepEqual(w.pings, [210]); await w.run(301, 430, 10); assert.deepEqual(w.pings, [210, 420]); }

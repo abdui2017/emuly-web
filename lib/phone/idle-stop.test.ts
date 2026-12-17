@@ -40,6 +40,16 @@ test("a phone with a recent action keeps running and Android is not asked", asyn
   } finally { client.close(); }
 });
 
+test("idle stop skips blocked owners and resumes after unblock", async () => {
+  const client = await fixture(ago(31));
+  try {
+    await client.execute("UPDATE users SET blocked = 1");
+    assert.deepEqual((await run(client, 40 * 60_000)).stops, []);
+    await client.execute("UPDATE users SET blocked = 0");
+    assert.deepEqual((await run(client, 40 * 60_000)).stops, ["p1"]);
+  } finally { client.close(); }
+});
+
 test("a phone with no action and no Android input for its idle time stops", async () => {
   const client = await fixture(ago(31));
   try { assert.deepEqual((await run(client, 40 * 60_000)).stops, ["p1"]); }

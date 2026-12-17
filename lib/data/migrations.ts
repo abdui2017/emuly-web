@@ -675,4 +675,6 @@ export const MIGRATIONS = [
   BEGIN
     ${bumpDashboardVersion("NEW.user_id")}
   END;`,
+  // Idle stop, keep-awake and runner updates only need running phones each minute.
+  `CREATE INDEX phones_running ON phones(state, user_id) WHERE state = 'running';`,
 ];

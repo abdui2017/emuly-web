@@ -106,7 +106,7 @@ export function createScheduler({ database, parts, clock = Date.now, limit = 8, 
     });
   }
 
-  type User = { userId: number; phones: PhoneState[]; syncedAt: number | null };
+  type User = { userId: number; phones: PhoneState[]; syncedAt: number | null; retryAt?: number };
   /** The users() list as last read, and the scheduler_changes version it was read at. */
   let cached: { version: number; list: User[] } | null = null;
 
@@ -114,9 +114,7 @@ export function createScheduler({ database, parts, clock = Date.now, limit = 8, 
 
   // Budget and retention run once per owner, regardless of the last sync time.
   async function eligibleUserIds(): Promise<number[]> {
-    const rows = (await database.execute(`SELECT p.user_id FROM phones p
-      JOIN users u ON u.id = p.user_id WHERE ${eligible}`)).rows;
-    return [...new Set(rows.map(row => Number(row.user_id)))];
+    return (await syncUsers()).map(user => user.userId);
   }
 
   async function users(): Promise<User[]> {
@@ -167,6 +165,8 @@ export function createScheduler({ database, parts, clock = Date.now, limit = 8, 
     const byId = new Map(list.map(user => [user.userId, user]));
     await eachLimited(due, limit, async userId => {
       const user = byId.get(userId)!;
+      // Skip both owner reads during backoff. A tier or block change reloads the list.
+      if (user.retryAt && user.retryAt > now) { waits.push(user.retryAt - now); return; }
       const interval = syncIntervalFor(user.phones);
       // The list can hold an old synced_at. Another caller synced this user since: wait for that sync's interval.
       const last = await syncedAt(userId);
@@ -176,7 +176,11 @@ export function createScheduler({ database, parts, clock = Date.now, limit = 8, 
         if (left > 0) { waits.push(left); return; }
       }
       const backoff = await parts.backoffLeft(userId);
-      if (backoff) { waits.push(backoff); return; }
+      if (backoff) {
+        user.retryAt = clock() + backoff;
+        waits.push(backoff);
+        return;
+      }
       syncing.add(userId);
       try { await parts.sync(userId); await parts.clearBackoff(userId); }
       catch (error) { await parts.backOff(userId, error); }

@@ -80,6 +80,33 @@ test("a phone or a block that changes between sync passes takes effect on the ne
   } finally { client.close(); }
 });
 
+test("a due owner in backoff skips repeated checks and syncs when the wait expires", async () => {
+  const { client } = await database();
+  try {
+    let now = NOW;
+    let checks = 0;
+    const record: string[] = [];
+    const parts = fakeParts(record);
+    parts.backoffLeft = async id => {
+      if (id !== 1) return 0;
+      checks++;
+      return NOW + 12_000 - now;
+    };
+    const scheduler = createScheduler({ database: client, parts, clock: () => now });
+    await scheduler.syncDue();
+    assert.deepEqual(record.sort(), ["sync:2", "sync:3"]);
+    now += 5_000;
+    await scheduler.syncDue();
+    now += 5_000;
+    assert.equal(await scheduler.syncDue(), 2_000);
+    assert.equal(checks, 1);
+    now += 2_000;
+    await scheduler.syncDue();
+    assert.equal(checks, 2);
+    assert.equal(record.at(-1), "sync:1");
+  } finally { client.close(); }
+});
+
 test("a user that a page visit synced since the list was read is not synced again", async () => {
   const { client } = await database();
   try {

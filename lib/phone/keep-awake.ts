@@ -34,7 +34,7 @@ export function createKeepAwake({ database, ping, clock = Date.now, log = consol
     const rows = (await database.execute(`SELECT p.user_id, p.id, p.codespace_name, p.idle_timeout_min, p.provider_idle_min,
         p.last_started_at, COALESCE(p.last_activity_at, p.android_started_at, p.last_started_at) AS since,
         EXISTS (SELECT 1 FROM phone_keeps k WHERE k.phone_id = p.id) AS kept
-      FROM phones p WHERE p.state = 'running'`)).rows;
+      FROM phones p JOIN users u ON u.id = p.user_id WHERE p.state = 'running' AND u.blocked = 0`)).rows;
     const now = clock();
     const running = new Set<string>();
     const due: { phone: AwakePhone; key: string }[] = [];
