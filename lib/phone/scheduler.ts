@@ -110,10 +110,19 @@ export function createScheduler({ database, parts, clock = Date.now, limit = 8, 
   /** The users() list as last read, and the scheduler_changes version it was read at. */
   let cached: { version: number; list: User[] } | null = null;
 
+  const eligible = "u.blocked = 0 AND p.state != 'deleted' AND p.codespace_name NOT LIKE 'pending:%'";
+
+  // Budget and retention run once per owner, regardless of the last sync time.
+  async function eligibleUserIds(): Promise<number[]> {
+    const rows = (await database.execute(`SELECT p.user_id FROM phones p
+      JOIN users u ON u.id = p.user_id WHERE ${eligible}`)).rows;
+    return [...new Set(rows.map(row => Number(row.user_id)))];
+  }
+
   async function users(): Promise<User[]> {
     const rows = (await database.execute(`SELECT p.user_id, p.state, p.android_state, s.synced_at FROM phones p
       JOIN users u ON u.id = p.user_id LEFT JOIN user_syncs s ON s.user_id = p.user_id
-      WHERE u.blocked = 0 AND p.state != 'deleted' AND p.codespace_name NOT LIKE 'pending:%'`)).rows;
+      WHERE ${eligible}`)).rows;
     const byUser = new Map<number, User>();
     for (const row of rows) {
       const userId = Number(row.user_id);
@@ -183,14 +192,14 @@ export function createScheduler({ database, parts, clock = Date.now, limit = 8, 
   async function minute() {
     await recordSchedulerRun(database, "reconcile", async () => {
       await parts.minute();
-      const ids = (await users()).map(user => user.userId);
+      const ids = await eligibleUserIds();
       await eachLimited(ids, limit, async userId => { if (!(await parts.backoffLeft(userId))) await parts.protectBudget(userId); });
     }, clock);
   }
 
   async function hourly() {
     await purgeOldLeases(database).catch(() => log("[scheduler] lease purge failed"));
-    const ids = (await users()).map(user => user.userId);
+    const ids = await eligibleUserIds();
     await eachLimited(ids, limit, async userId => { if (!(await parts.backoffLeft(userId))) await parts.protectRetention(userId); });
   }
 

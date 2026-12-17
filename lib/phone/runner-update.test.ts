@@ -1,3 +1,4 @@
+import type { InStatement } from "@libsql/client";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createClient } from "../data/async-database.ts";
@@ -172,4 +173,50 @@ test("image version and free disk are saved also on a busy phone; the version ne
   await updater.pass();
   assert.deepEqual(Object.values(await row()), [2, 1000, 31182, new Date(now).toISOString()]);
   client.close();
+});
+
+test("one health update keeps runner changes independent of disk freshness", async () => {
+  const client = await database([["p1", "running", "ready"]]);
+  try {
+    let now = NOW;
+    let reply: RunnerHealth = {};
+    const writes: number[] = [];
+    const db = new Proxy(client, { get(target, key) {
+      if (key === "execute") return async (statement: InStatement) => {
+        const result = await target.execute(statement);
+        if (/UPDATE phones SET/i.test(typeof statement === "string" ? statement : statement.sql)) writes.push(result.rowsAffected);
+        return result;
+      };
+      return Reflect.get(target, key);
+    } });
+    const updater = createRunnerUpdater({
+      database: db, version: 17, scripts: () => "hash", clock: () => now, log: () => {},
+      health: async () => ({ ...reply, busy: { viewers: 1 } }),
+      androidIdleMs: async () => 0, install: async () => ({ state: "ready" }),
+      withUserLease: (userId, work) => withLease(client, `phones:${userId}`, work),
+    });
+    async function check(health: RunnerHealth, affected: number[], expected: unknown[]) {
+      reply = health;
+      writes.length = 0;
+      await updater.pass();
+      assert.deepEqual(writes, affected);
+      const row = (await client.execute("SELECT runner_version, image_version, disk_free_mb, disk_total_mb, disk_checked_at FROM phones")).rows[0]!;
+      assert.deepEqual(Object.values(row), expected);
+    }
+    const first = new Date(now).toISOString();
+    await check({ version: 16, image_version: 2, disk_free_mb: 2000, disk_total_mb: 4000 }, [1], [16, 2, 2000, 4000, first]);
+    now += 10 * 60_000;
+    const changed = { version: 17, image_version: 1, disk_free_mb: 1744, disk_total_mb: 4100 };
+    await check(changed, [1], [17, 2, 2000, 4000, first]);
+    await check(changed, [0], [17, 2, 2000, 4000, first]);
+    now++;
+    const refreshed = new Date(now).toISOString();
+    await check(changed, [1], [17, 2, 1744, 4100, refreshed]);
+    now++;
+    const latest = new Date(now).toISOString();
+    await check({ disk_free_mb: 1487, disk_total_mb: 4100 }, [1], [17, 2, 1487, 4100, latest]);
+    await check({ version: 18 }, [1], [18, 2, 1487, 4100, latest]);
+    await check({ image_version: 3 }, [1], [18, 3, 1487, 4100, latest]);
+    await check({}, [], [18, 3, 1487, 4100, latest]);
+  } finally { client.close(); }
 });

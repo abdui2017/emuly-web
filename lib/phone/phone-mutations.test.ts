@@ -470,6 +470,30 @@ test("a failed stop preserves the phone state and records GitHub's message witho
   } finally { await f.close(); }
 });
 
+test("wake writes the timestamp once even if the phone became running during the GitHub request", async () => {
+  for (const alreadyRunning of [false, true]) {
+    const name = "generated-phone-aaaa";
+    const f = fixture(async url => {
+      if (String(url).endsWith("/start") && alreadyRunning) {
+        f.database.exec("UPDATE phones SET state = 'running'");
+        return Response.json(space(name, "Available"));
+      }
+      // GitHub can still report Shutdown immediately after accepting a start.
+      return Response.json(space(name, "Shutdown"));
+    });
+    try {
+      f.add("phone-aaaa");
+      f.database.exec(`UPDATE phones SET cores = 2;
+        CREATE TABLE wake_writes (ts TEXT);
+        CREATE TRIGGER count_wakes AFTER UPDATE OF last_started_at ON phones
+          BEGIN INSERT INTO wake_writes VALUES (NEW.last_started_at); END;`);
+      await f.service.start(1, "phone-aaaa");
+      assert.deepEqual(f.database.prepare("SELECT ts FROM wake_writes").all().map(row => row.ts), ["2026-11-07T00:00:00.000Z"]);
+      assert.equal(f.database.prepare("SELECT state FROM phones").get()?.state, alreadyRunning ? "running" : "booting");
+    } finally { await f.close(); }
+  }
+});
+
 test("overlapping start and stop requests cannot race on the same phone", async () => {
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -485,6 +509,7 @@ test("overlapping start and stop requests cannot race on the same phone", async 
     f.add("phone-aaaa", 1, "automatic-owned");
     starting = f.service.start(1, "phone-aaaa");
     await entered.promise;
+    await assert.rejects(f.service.start(1, "phone-aaaa"), /already in progress/);
     await assert.rejects(f.service.stop(1, "phone-aaaa"), /already in progress/);
     assert.equal(calls, 1);
     release.resolve();
@@ -624,6 +649,121 @@ test("phone HTTP API authenticates, rejects cross-site creation, passes defaults
     const playId = (await play.json()).id;
     assert.equal(f.database.prepare("SELECT play_store FROM phones WHERE id = ?").get(playId)?.play_store, 1);
     assert.equal(f.database.prepare("SELECT play_store FROM phones WHERE id = ?").get(id)?.play_store, 0);
+  } finally { await f.close(); }
+});
+
+test("sync skips a stale transition and keep completion if state changes while taking the lease", async () => {
+  const f = fixture(async () => Response.json({ codespaces: [space("generated-phone-aaaa", "Shutdown")] }));
+  try {
+    f.add("phone-aaaa");
+    f.database.exec(`INSERT INTO phone_keeps (phone_id, phase, requested_at)
+        VALUES ('phone-aaaa', 'stopping', '2026-11-07T00:00:00.000Z');
+      CREATE TRIGGER race_start AFTER INSERT ON coordination_leases
+        WHEN NEW.resource = 'phone:phone-aaaa:busy' BEGIN
+          UPDATE phones SET state = 'running', android_state = 'ready' WHERE id = 'phone-aaaa';
+        END;`);
+    await f.service.sync(1);
+    assert.equal(f.database.prepare("SELECT state FROM phones").get()?.state, "running");
+    assert.equal(f.database.prepare("SELECT phase FROM phone_keeps").get()?.phase, "stopping");
+    assert.equal(f.database.prepare("SELECT count(*) AS n FROM events").get()?.n, 0);
+    assert.equal(await leaseHeld(f.asyncDatabase, "phone:phone-aaaa:busy"), false);
+
+    f.database.exec("DROP TRIGGER race_start");
+    await f.service.sync(1);
+    assert.equal(f.database.prepare("SELECT state FROM phones").get()?.state, "stopped");
+    assert.equal(f.database.prepare("SELECT count(*) AS n FROM phone_keeps").get()?.n, 0);
+    assert.equal(f.database.prepare("SELECT count(*) AS n FROM events WHERE kind = 'phone.kept'").get()?.n, 1);
+  } finally { await f.close(); }
+});
+
+test("sync ignores other phones' keep and setup records and rejects unowned or deleted phones", async () => {
+  const f = fixture(async () => { throw new Error("unexpected GitHub request"); });
+  try {
+    f.add("phone-aaaa");
+    f.add("phone-bbbb", 2);
+    f.database.exec(`INSERT INTO phone_keeps (phone_id, phase, requested_at) VALUES ('phone-bbbb', 'starting', '2026-11-07');
+      INSERT INTO phone_setup_attempts (phone_id, attempt_id, failed) VALUES ('phone-bbbb', 'old', 1);`);
+    const reasons: unknown[] = [];
+    const service = createPhoneService({ database: f.asyncDatabase, github: f.github,
+      emit: event => { if (event.type === "phone.starting") reasons.push(event.data.reason); } });
+    const observe = () => service.observeCodespace(1, "phone-aaaa", space("generated-phone-aaaa", "Available"));
+    await assert.rejects(f.service.observeCodespace(2, "phone-aaaa", space("generated-phone-aaaa", "Available")), /Phone not found/);
+    await observe();
+    const row = f.database.prepare("SELECT state, state_detail FROM phones WHERE id = 'phone-aaaa'").get();
+    assert.equal(row?.state, "booting");
+    assert.match(String(row?.state_detail), /setup is not connected/);
+    await service.observeCodespace(2, "phone-bbbb", space("generated-phone-bbbb", "Available"));
+    assert.deepEqual(reasons, ["github", "retention"]);
+    f.database.exec("UPDATE phones SET state = 'deleted' WHERE id = 'phone-aaaa'");
+    await assert.rejects(observe(), /Phone not found/);
+  } finally { await f.close(); }
+});
+
+test("sync skips unchanged phones and combines Android cleanup with real phone updates", async () => {
+  const f = fixture(async () => { throw new Error("unexpected GitHub request"); });
+  try {
+    const id = "phone-aaaa";
+    f.add(id);
+    const stopped = space("generated-phone-aaaa");
+    await f.service.observeCodespace(1, id, stopped);
+    // Count every matched phone update, even when dashboard triggers see no changed values.
+    f.database.exec(`CREATE TABLE phone_updates (phone_id TEXT);
+      CREATE TRIGGER count_updates AFTER UPDATE ON phones BEGIN
+        INSERT INTO phone_updates VALUES (NEW.id);
+      END;`);
+    const observe = async (provider: Codespace, expected: number) => {
+      f.database.exec("DELETE FROM phone_updates");
+      await f.service.observeCodespace(1, id, provider);
+      assert.equal(f.database.prepare("SELECT count(*) AS n FROM phone_updates").get()?.n, expected);
+    };
+    f.database.exec("INSERT INTO phone_setup_attempts (phone_id, attempt_id) VALUES ('phone-aaaa', 'old')");
+    await observe(stopped, 0);
+    assert.equal(f.database.prepare("SELECT count(*) AS n FROM phone_setup_attempts").get()?.n, 0);
+    f.database.exec("UPDATE phones SET android_error = 'stale'");
+    await observe(stopped, 1);
+    assert.equal(f.database.prepare("SELECT android_error FROM phones").get()?.android_error, null);
+    await observe({ ...stopped, location: "EastUs" }, 1);
+    await observe({ ...stopped, machine: { ...machine, cpus: 4 } }, 1);
+    await observe({ ...stopped, retention_expires_at: "2026-12-01T00:00:00.000Z", machine: undefined }, 1);
+    await observe({ ...stopped, machine: undefined }, 0);
+    const row = f.database.prepare("SELECT location, cores, retention_at FROM phones").get();
+    assert.deepEqual([row?.location, row?.cores, row?.retention_at], ["EastUs", 4, "2026-12-01T00:00:00.000Z"]);
+
+    f.database.exec("UPDATE phones SET state = 'running', android_state = 'ready', retention_at = NULL, stop_reason = 'user'");
+    await observe({ ...stopped, state: "Available", machine: undefined }, 0);
+    await observe(stopped, 1);
+    const result = f.database.prepare("SELECT state, android_state, stop_reason FROM phones").get();
+    assert.deepEqual([result?.state, result?.android_state, result?.stop_reason], ["stopped", "idle", null]);
+    await observe(stopped, 0);
+  } finally { await f.close(); }
+});
+
+test("sync respects the strict stop grace across long histories, tied timestamps and external restarts", async () => {
+  const f = fixture(async () => { throw new Error("unexpected GitHub request"); });
+  try {
+    const id = "phone-aaaa";
+    f.add(id);
+    f.database.exec(`WITH RECURSIVE taps(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM taps WHERE n < 10000)
+      INSERT INTO events (user_id, phone_id, ts, kind, message)
+      SELECT 1, 'phone-aaaa', '2026-11-01T00:00:00.000Z', 'step', 'tap' FROM taps`);
+    const observe = async (provider: string, expected: string) => {
+      f.database.prepare("UPDATE phones SET state = 'stopping' WHERE id = ?").run(id);
+      await f.service.observeCodespace(1, id, space("generated-phone-aaaa", provider));
+      assert.equal(f.database.prepare("SELECT state FROM phones WHERE id = ?").get(id)?.state, expected, provider);
+    };
+    await observe("Available", "booting");
+    const insert = f.database.prepare("INSERT INTO events (user_id, phone_id, ts, kind, message) VALUES (1, ?, ?, 'step', 'stop accepted')");
+    for (let i = 0; i < 2; i++) insert.run(id, "2026-11-07T00:00:00.000Z");
+    f.advance(179_000);
+    await observe("Available", "stopping");
+    await observe("Starting", "stopping");
+    await observe("Unavailable", "stopping");
+    await observe("Shutdown", "stopped");
+    f.advance(1_000);
+    await observe("Available", "booting");
+    f.advance(1_000);
+    await observe("Available", "booting");
+    await observe("ShuttingDown", "stopping");
   } finally { await f.close(); }
 });
 

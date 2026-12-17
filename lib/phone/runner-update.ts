@@ -132,25 +132,27 @@ export function createRunnerUpdater({ database, version, scripts, health, androi
       args: [runnerVersion, phone.id, runnerVersion] }).catch(() => {});
   }
 
-  /**
-   * Saves image version and free disk (docs/phone-image-versioning.md). The version never goes down,
-   * so an old deploy or a bad read cannot mark a phone as old. Free disk is written only when it moved
-   * by more than 256 MB, or every 10 min so disk_checked_at stays fresh. A failure only logs.
-   */
-  async function recordHost(phone: UpdatePhone, health: RunnerHealth) {
+  // Preserve the host update rules even when only the runner version changed.
+  const newerImage = "(?1 IS NOT NULL AND coalesce(image_version, 0) < ?1)";
+  const saveDisk = `(?2 IS NOT NULL AND (${newerImage} OR disk_free_mb IS NULL OR abs(disk_free_mb - ?2) > 256
+    OR disk_checked_at IS NULL OR disk_checked_at < ?6))`;
+
+  async function recordHealth(phone: UpdatePhone, health: RunnerHealth) {
     const { imageVersion, diskFreeMb, diskTotalMb } = hostFields(health);
-    if (imageVersion === null && diskFreeMb === null) return;
-    const at = new Date(clock()).toISOString();
-    const stale = new Date(clock() - 10 * 60_000).toISOString();
+    if (imageVersion === null && diskFreeMb === null) return record(phone, health.version);
+    const runnerVersion = typeof health.version === "number" ? health.version : null;
+    const now = clock();
+    const at = new Date(now).toISOString();
+    const stale = new Date(now - 10 * 60_000).toISOString();
     await database.execute({ sql: `UPDATE phones SET
-        image_version = CASE WHEN ?1 IS NULL THEN image_version ELSE max(coalesce(image_version, 0), ?1) END,
-        disk_free_mb = coalesce(?2, disk_free_mb), disk_total_mb = coalesce(?3, disk_total_mb),
-        disk_checked_at = CASE WHEN ?2 IS NULL THEN disk_checked_at ELSE ?4 END
-      WHERE id = ?5 AND (
-        (?1 IS NOT NULL AND coalesce(image_version, 0) < ?1)
-        OR (?2 IS NOT NULL AND (disk_free_mb IS NULL OR abs(disk_free_mb - ?2) > 256 OR disk_checked_at IS NULL OR disk_checked_at < ?6)))`,
-      args: [imageVersion, diskFreeMb, diskTotalMb, at, phone.id, stale] })
-      .catch(error => log(`[runner-update] ${phone.id}: host info not saved (${error instanceof Error ? error.name : "unknown"})`));
+        runner_version = coalesce(?7, runner_version),
+        image_version = CASE WHEN ${newerImage} THEN ?1 ELSE image_version END,
+        disk_free_mb = CASE WHEN ${saveDisk} THEN ?2 ELSE disk_free_mb END,
+        disk_total_mb = CASE WHEN ${saveDisk} THEN ?3 ELSE disk_total_mb END,
+        disk_checked_at = CASE WHEN ${saveDisk} THEN ?4 ELSE disk_checked_at END
+      WHERE id = ?5 AND ((?7 IS NOT NULL AND runner_version IS NOT ?7) OR ${newerImage} OR ${saveDisk})`,
+      args: [imageVersion, diskFreeMb, diskTotalMb, at, phone.id, stale, runnerVersion] })
+      .catch(error => log(`[runner-update] ${phone.id}: health not saved (${error instanceof Error ? error.name : "unknown"})`));
     if (storageNoticeMode() === "off") return;
     const state = storageState({ image_version: imageVersion, disk_free_mb: diskFreeMb, disk_total_mb: diskTotalMb, disk_checked_at: at }, clock());
     if ((storageSeen.get(phone.id) ?? "none") === state.kind) return;
@@ -169,8 +171,7 @@ export function createRunnerUpdater({ database, version, scripts, health, androi
     const before = await health(phone).catch(() => null);
     // No answer: the phone may be booting or stopping; the sync and setup paths own that.
     if (!before) return "busy";
-    await record(phone, before.version);
-    await recordHost(phone, before);
+    await recordHealth(phone, before);
     if (!quiet(phone, now)) return "busy";
     if (runnerNewer(before, version)) { failures.delete(phone.id); return "newer"; }
     if (runnerCurrent(before, version, scripts(), keyFingerprint(phone.codespaceName))) { failures.delete(phone.id); return "current"; }
