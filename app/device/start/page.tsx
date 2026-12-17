@@ -15,6 +15,11 @@ export const metadata = { title: "Sign in with a code — Emuly", robots: { inde
 
 /** Sign-in for AI agents that can only browse: the device flow of POST /v1/agent/device, in a page. */
 export default function DeviceStartPage() {
+  /* Known gap, left for later (seen December 15, 2026): for a split second before the content streams in, an
+     agent that reads the accessibility tree sees only "Skip to content", this empty main labeled "Loading sign-in",
+     and stray symbols from content not yet shown (the list's ticks and the phone animation). There is no heading
+     and no sign-in button yet, so an agent that reads too early may think sign-in is broken. People see nothing.
+     Possible fix: put the sign-in options (device sign-in, /llms.txt) in this fallback. */
   return <Suspense fallback={<main className={s.page} aria-label="Loading sign-in" />}>
     <DeviceStartContent />
   </Suspense>;
@@ -49,13 +54,15 @@ function Pending({ userCode }: { userCode: string }) {
     <p className={s.sub}>Your sign-in code is <strong data-user-code={userCode}>{userCode}</strong>. Ask your user to
       open <strong>{link}</strong> and approve this code. It lasts 10 minutes. This page signs in by itself once
       they approve.</p>
+    {/* Agents tend to pass on only the code, and the user then has to ask for the link. */}
+    <p className={s.sub}>Send your user the full link above, with the code in it, not just the code.</p>
     <Scope />
   </WaitForApproval>;
 }
 
 function Scope() {
   return <ul className={s.scope}>
-    <li data-kind="can">List, start, stop, and control your user&apos;s phones</li>
-    <li data-kind="cannot">Delete phones, change settings, or edit webhooks</li>
+    <li data-kind="can">List, start, stop, and control your user&apos;s phones, and delete ones that failed to start</li>
+    <li data-kind="cannot">Delete other phones without your user&apos;s approval, change settings, or edit webhooks</li>
   </ul>;
 }

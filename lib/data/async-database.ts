@@ -83,13 +83,18 @@ function localClient() {
   return local;
 }
 
+/** How long local SQLite waits for another process's lock, as busy_timeout in database.ts. Without it, a
+ * write fails at once with SQLITE_BUSY. The libsql client then leaves the failed statement open, so that
+ * connection keeps its lock and every other process is blocked until a garbage collection. */
+const LOCAL_BUSY_MS = 5000;
+
 /** Local SQLite cannot wait on a second writer while its first writer awaits JS.
  * Queue root operations until an interactive transaction releases its connection.
  * Transaction handles execute directly; remote clients use the provider's pool.
  */
 export function createClient(config: Config): Client {
   if (isRemote(config.url)) return remoteClient(config);
-  const client = localClient()(config);
+  const client = localClient()({ timeout: LOCAL_BUSY_MS, ...config });
   if (!config.url.startsWith("file:")) return client;
   let pending = Promise.resolve();
   async function acquire() {

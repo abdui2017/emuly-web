@@ -79,6 +79,13 @@ export function controlMessage(input, { pointerBase = 0 } = {}) {
     b[1] = { down: 0, up: 1, move: 2, cancel: 3 }[input.action];
     b.writeBigUInt64BE(BigInt(input.pointer + pointerBase), 2);
     b.writeUInt16BE(["up", "cancel"].includes(input.action) ? 0 : 65535, 22);
+    // scrcpy 5.0.1 forgets a finger only after an "up". With a "cancel" alone, the next tap of another
+    // finger is a second finger, and it fails. The "cancel" goes first, so the app does not see a tap.
+    if (input.action === "cancel") {
+      const up = Buffer.from(b);
+      up[1] = 1;
+      return Buffer.concat([b, up]);
+    }
   } else if (type === "hover") {
     // A mouse with no button down, as scrcpy's own window sends it. Android answers hover only
     // from the mouse pointer ID (-1), never from a finger, so pointerBase does not apply.
@@ -86,6 +93,9 @@ export function controlMessage(input, { pointerBase = 0 } = {}) {
     if (!["move", "exit"].includes(input.action)) throw new Error("Invalid hover");
     b[1] = input.action === "move" ? 7 : 10;
     b.writeBigUInt64BE(0xFFFFFFFFFFFFFFFFn, 2);
+    // scrcpy 5.0.1 takes a HOVER_EXIT for a finger that stays down, and Android then drops every later
+    // touch. An action button other than the primary one (2 = secondary) makes it a mouse event.
+    if (input.action === "exit") b.writeUInt32BE(2, 24);
   } else {
     if (![input.dx, input.dy].every(n => Number.isFinite(n) && Math.abs(n) <= 16)) throw new Error("Invalid wheel");
     b.writeInt16BE(Math.round(input.dx / 16 * 32767), 13); b.writeInt16BE(Math.round(input.dy / 16 * 32767), 15);
