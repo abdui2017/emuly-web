@@ -1,4 +1,5 @@
 import "server-only";
+import type { ViewingCheck } from "./phone-observation.ts";
 import { NO_STORE, apiError } from "../http.ts";
 import { crossOrigin } from "../auth/origin.ts";
 import { phoneNotReady } from "./phone-not-ready.ts";
@@ -9,7 +10,7 @@ type Direct = (input: { userId: number; phoneId: string; codespaceName: string; 
   Promise<{ url: string; ticket: string } | undefined>;
 const QUALITIES = new Set(["auto", "sharp", "saver"]);
 type Lease = Awaited<ReturnType<Parameters<typeof issueStreamTicket>[0]["open"]>>;
-type StoredPhone = { state: string; android_state: string; codespace_name?: string | null; android_started_at?: string | null };
+type StoredPhone = { viewingCheck?: ViewingCheck; state: string; android_state: string; codespace_name?: string | null; android_started_at?: string | null };
 const EMPTY_ERRORS: Record<number, [string, string]> = {
   400: ["invalid_input", "The request body is not valid."], 401: ["unauthorized", "Sign in again."],
   403: ["forbidden", "This request must come from the Emuly page."], 404: ["not_found", "Phone not found."],
@@ -24,7 +25,7 @@ export function createPhoneStreamApi({ user, phone, open, observation, issue, di
   direct?: Direct;
   open: (userId: number, id: string, sessionId: string) => Promise<Lease>;
   issue?: (ticket: { userId: number; phoneId: string; sessionId: string; origin: string; cookie: string }) => Promise<string>;
-  observation?: (userId: number, id: string) => string | undefined | Promise<string | undefined>;
+  observation?: (userId: number, id: string, checked?: ViewingCheck) => string | undefined | Promise<string | undefined>;
 }) {
   return async (request: Request, id: string) => {
     const origin = new URL(request.url).origin;
@@ -56,7 +57,7 @@ export function createPhoneStreamApi({ user, phone, open, observation, issue, di
       const wantRelay = new URL(request.url).searchParams.get("relay") !== "0";
       const [early, attemptId, directStream] = await Promise.all([
         wantRelay ? relayTicket() : undefined,
-        observation?.(identity.id, id),
+        observation?.(identity.id, id, stored.viewingCheck),
         direct && stored.codespace_name
           ? direct({ userId: identity.id, phoneId: id, codespaceName: stored.codespace_name, sessionId: identity.sessionId, quality, origin, boot: stored.android_started_at }).catch(() => undefined)
           : undefined,

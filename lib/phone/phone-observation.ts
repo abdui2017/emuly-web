@@ -5,6 +5,7 @@ import { createDiagnostics, newDiagnosticId } from "../diagnostics/diagnostics.t
 import { diagnosticId, type Step, type StepCode } from "../diagnostics/diagnostic-contract.ts";
 
 type Owner = { userId: number; id: string };
+export type ViewingCheck = { operationId?: string; active: boolean };
 type Window = { operationId?: string; expires: number; inputUntil: number; lastInputSummary: number };
 type BrowserAttempt = { operationId: string; expires: number; runId: string; sequence: number; reports: number;
   lastPresence: number; milestones: Set<string> };
@@ -27,23 +28,37 @@ export function createPhoneObservations(database: Client) {
   const opening = new Map<string, Promise<Window>>();
   // Diagnostics cover every phone when EMULY_DIAGNOSTICS=1. There is no per-phone filter.
   const enabled = (_phone: Owner) => process.env.EMULY_DIAGNOSTICS === "1";
-  function window(phone: Owner): Promise<Window> {
+  function window(phone: Owner, checked?: ViewingCheck): Promise<Window> {
     const key = `${phone.userId}:${phone.id}`;
     const existing = opening.get(key);
     if (existing) return existing;
-    const task = loadWindow(phone).finally(() => opening.delete(key));
+    const task = loadWindow(phone, checked).finally(() => opening.delete(key));
     opening.set(key, task);
     return task;
   }
-  async function loadWindow(phone: Owner): Promise<Window> {
+  async function loadWindow(phone: Owner, checked?: ViewingCheck): Promise<Window> {
     const key = `${phone.userId}:${phone.id}`, now = Date.now();
-    for (const [id, w] of viewing) if (w.expires < now) { await store.finish(w.operationId, "succeeded"); viewing.delete(id); }
     let w = viewing.get(key);
-    if (w && !await store.active(w.operationId)) { viewing.delete(key); w = undefined; }
+    if (w && w.expires < now) {
+      viewing.delete(key);
+      void store.finish(w.operationId, "succeeded");
+      w = undefined;
+    }
+    if (w) {
+      // A concurrent request may have replaced the window since the phone lookup.
+      const active = checked && checked.operationId === w.operationId ? checked.active : await store.active(w.operationId);
+      if (!active) { viewing.delete(key); w = undefined; }
+    }
     if (!w) {
       w = { operationId: await store.operation(phone.userId, phone.id, "viewing_session", true), expires: now + 15 * 60000,
         inputUntil: 0, lastInputSummary: 0 };
       viewing.set(key, w);
+    }
+    // Queue unrelated cleanup after this phone's work. finish keeps the write alive on Vercel.
+    for (const [id, expired] of viewing) {
+      if (expired.expires >= now) continue;
+      viewing.delete(id);
+      void store.finish(expired.operationId, "succeeded");
     }
     return w;
   }
@@ -82,14 +97,29 @@ export function createPhoneObservations(database: Client) {
         await store.mark(w.operationId, "input_summary", { recentInput: true });
       }
     },
+    // Validate the cached window in the ticket's ownership read, outside the diagnostics write queue.
+    async streamPhone(userId: number, id: string) {
+      const operationId = viewing.get(`${userId}:${id}`)?.operationId;
+      const row = (await database.execute({
+        sql: `SELECT state, android_state, codespace_name, android_started_at,
+          EXISTS (SELECT 1 FROM diagnostic_operations o WHERE o.id = ?
+            AND o.run_id = phones.diagnostic_run_id AND o.outcome = 'running') AS active
+          FROM phones WHERE user_id = ? AND id = ? AND state != 'deleted'`,
+        args: [operationId ?? null, userId, id],
+      })).rows[0];
+      if (!row) return undefined;
+      return { state: row.state as string, android_state: row.android_state as string,
+        codespace_name: row.codespace_name as string | null, android_started_at: row.android_started_at as string | null,
+        viewingCheck: { operationId, active: row.active === 1 } };
+    },
     /**
      * The attempt id is a signed token: <nonce>.<operationId>.<expires>.<mac>. The mac binds the owner and
      * the phone, so any server instance can check it. Before, the attempt lived in the memory of the instance
      * that issued it, and a report that reached another Vercel instance got 400.
      */
-    async issue(phone: Owner) {
+    async issue(phone: Owner, checked?: ViewingCheck) {
       if (!enabled(phone)) return;
-      const operationId = (await window(phone)).operationId;
+      const operationId = (await window(phone, checked)).operationId;
       if (!operationId) return;
       const head = `${newDiagnosticId()}.${operationId}.${(Date.now() + ATTEMPT_MS).toString(36)}`;
       return `${head}.${attemptMac(phone, head)}`;

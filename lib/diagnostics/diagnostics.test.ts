@@ -210,20 +210,25 @@ test("local exports omit private linkage, timestamps, and rejected content; shut
   } finally { f.close(); }
 });
 
+function slowDiagnostics(database: ReturnType<typeof createClient>, blocked = () => true) {
+  let open!: () => void;
+  const gate = new Promise<void>(resolve => { open = resolve; });
+  const slow = new Proxy(database, { get(target, key) {
+    if (key === "transaction") return async (...args: Parameters<typeof target.transaction>) => {
+      if (blocked()) await gate;
+      return target.transaction(...args);
+    };
+    const value = Reflect.get(target, key);
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  return { slow, open };
+}
+
 test("a slow diagnostics database never slows the user or agent request", async () => {
   const f = await fixture();
   try {
     // Every diagnostic transaction stays shut until the request is done. If the request waited, it would hang.
-    let open!: () => void;
-    const gate = new Promise<void>(resolve => { open = resolve; });
-    const slow = new Proxy(f.database, { get(target, key) {
-      if (key === "transaction") return async (...args: Parameters<typeof target.transaction>) => {
-        await gate;
-        return target.transaction(...args);
-      };
-      const value = Reflect.get(target, key);
-      return typeof value === "function" ? value.bind(target) : value;
-    } });
+    const { slow, open } = slowDiagnostics(f.database);
     const store = createDiagnostics(slow);
     const op = await store.operation(1, "phone-aaaa", "create");
     assert.equal(await store.scope(op, () => measure("github_create", async () => 7)), 7);
@@ -231,6 +236,43 @@ test("a slow diagnostics database never slows the user or agent request", async 
     await store.settled();
     assert.equal((await f.database.execute({ sql: "SELECT count(*) AS n FROM diagnostic_steps WHERE code = 'github_create' AND outcome = 'succeeded'", args: [] })).rows[0]?.n, 1);
   } finally { f.close(); }
+});
+
+test("ticket lookup reuses an active window while expired sessions finish in the background", async t => {
+  const f = await fixture();
+  let blocked = false;
+  const { slow, open } = slowDiagnostics(f.database, () => blocked);
+  const store = createDiagnostics(slow);
+  try {
+    await f.database.execute(`INSERT INTO phones (id, user_id, codespace_name, repo_full_name, machine, state, created_at)
+      VALUES ('phone-bbbb', 2, 'other-codespace', 'private/repo', 'machine', 'running', '${ts}')`);
+    const observations = phoneObservations(slow);
+    const owner = { userId: 1, id: "phone-aaaa" };
+    const issue = async () => {
+      const phone = await observations.streamPhone(owner.userId, owner.id);
+      assert.ok(phone);
+      return (await observations.issue(owner, phone.viewingCheck))!.split(".")[1];
+    };
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const old = (await observations.issue({ userId: 2, id: "phone-bbbb" }))!.split(".")[1]!;
+    await store.settled();
+    now += 10 * 60000;
+    const current = await issue();
+    await store.settled();
+    assert.equal(await observations.streamPhone(2, owner.id), undefined);
+    now += 6 * 60000;
+    blocked = true;
+    const resultBeforeCleanup = await Promise.race([issue(), new Promise(resolve => setImmediate(() => resolve("blocked")))]);
+    assert.equal(resultBeforeCleanup, current);
+    open();
+    await store.settled();
+    const result = await f.database.execute({ sql: "SELECT outcome FROM diagnostic_operations WHERE id = ?", args: [old] });
+    assert.equal(result.rows[0]?.outcome, "succeeded");
+    await store.operation(1, owner.id, "resume", true);
+    await store.settled();
+    assert.notEqual(await issue(), current, "a new phone run invalidates the cached session");
+  } finally { open(); await store.settled(); f.close(); }
 });
 
 test("a quiet viewing session ends from stored steps: succeeded, failed, or interrupted only when work was cut off", async () => {

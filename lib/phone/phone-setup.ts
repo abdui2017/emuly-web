@@ -191,6 +191,8 @@ export function createPhoneSetup({ token, exec = codespaceExec }: {
     if (!isCodespaceName(codespaceName)) return false;
     // On a wake, autostart.sh starts the runner a few seconds after the codespace is Available.
     // Ask again for waitMs before setup falls back to SSH (measured 2026-11-14: one early ask missed it).
+    // TODO: Fall back to SSH immediately when /health confirms an older runner version.
+    // Keep retrying when the runner is still starting or its response is inconclusive.
     const until = Date.now() + waitMs;
     for (;;) {
       if (await askHealth(userId, codespaceName)) return true;
