@@ -173,6 +173,31 @@ test("outbox persists five retry delays across restarts, then fails; resend pres
   } finally { await f.close(); }
 });
 
+test("webhook deliveries only write the failure marker on first failure and recovery", async () => {
+  const f = fixture();
+  try {
+    const hook = await f.service().create(1, { url: "https://receiver.example" });
+    f.database.exec(`CREATE TABLE marker_writes (value TEXT);
+      CREATE TRIGGER count_marker AFTER UPDATE OF failing_since ON webhooks BEGIN
+        INSERT INTO marker_writes VALUES (NEW.failing_since);
+      END;`);
+    const success = f.outbox(async () => 204);
+    const failure = f.outbox(async () => 503);
+    for (let i = 0; i < 2; i++) {
+      await f.service().test(1, hook.id);
+      await success();
+      f.advance(5000);
+    }
+    const since = new Date(f.clock()).toISOString();
+    await f.service().test(1, hook.id); await failure();
+    f.advance(60_000); await failure();
+    assert.equal((await f.service().list(1))[0]?.failing_since, since);
+    f.advance(300_000); await success();
+    assert.deepEqual(f.database.prepare("SELECT value FROM marker_writes ORDER BY rowid").all().map(row => row.value), [since, null]);
+    assert.equal(f.database.prepare("SELECT sum(attempt) AS n FROM webhook_deliveries").get()?.n, 5);
+  } finally { await f.close(); }
+});
+
 test("only failures disable after three days without pending work; success resets the failure window", async () => {
   const f = fixture();
   try {

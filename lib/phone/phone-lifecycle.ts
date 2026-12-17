@@ -126,7 +126,7 @@ export function decideRunChanges({ previous, codespace, state, source, open, now
   return { close, create };
 }
 
-function phoneState(state: string) {
+export function phoneState(state: string) {
   if (state === "Shutdown") return "stopped";
   if (state === "Deleted") return "deleted";
   // GitHub's API can report ShuttingDown for many minutes after its web page already shows

@@ -7,6 +7,8 @@ import { createDiagnostics, diagnosticHealth, measure, writeFailureClass } from 
 import { diagnosticReport } from "./diagnostic-reports.ts";
 import { createPhoneObservations, phoneObservations } from "../phone/phone-observation.ts";
 import { createDiagnosticBrowserApi } from "./diagnostic-browser-api.ts";
+import { createPhoneStreamApi } from "../phone/phone-stream-api.ts";
+import { STOP_UNCONFIRMED } from "../phone/phone-stage.ts";
 
 const ts = "2026-11-08T00:00:00.000Z";
 const record: Step = { stepId: "a".repeat(32), producer: "setup", producerRunId: "b".repeat(32), sequence: 1,
@@ -113,6 +115,32 @@ test("measurement executes work once, survives unavailable telemetry storage, an
   } finally { f.close(); }
 });
 
+test("viewer checks require the owned phone and current run, including after a restart or deletion", async () => {
+  const f = await fixture();
+  try {
+    const id = "phone-aaaa";
+    const op = await f.store.operation(1, id, "viewing_session", true);
+    for (const check of [f.store.sameRun, f.store.active]) {
+      assert.equal(await check(op, 1, id), true);
+      assert.equal(await check(op, 2, id), false, "wrong owner");
+      assert.equal(await check(op, 1, "phone-bbbb"), false, "wrong phone");
+    }
+    await f.store.finish(op, "succeeded");
+    assert.equal(await f.store.sameRun(op, 1, id), true, "late timing report for the same run");
+    assert.equal(await f.store.active(op, 1, id), false, "finished windows cannot be reused");
+    const previous = await f.store.operation(1, id, "viewing_session", true);
+    await f.store.operation(1, id, "resume", true);
+    const current = await f.store.operation(1, id, "viewing_session", true);
+    for (const check of [f.store.sameRun, f.store.active]) {
+      assert.equal(await check(previous, 1, id), false, "previous run");
+      assert.equal(await check(current, 1, id), true);
+    }
+    await f.database.execute({ sql: "UPDATE phones SET state = 'deleted' WHERE id = ?", args: [id] });
+    assert.equal(await f.store.sameRun(current, 1, id), false);
+    assert.equal(await f.store.active(current, 1, id), false);
+  } finally { f.close(); }
+});
+
 test("browser ingestion binds milestones to an owned server attempt and exposes no diagnostic read method", async () => {
   const f = await fixture();
   try {
@@ -156,7 +184,7 @@ test("a batch of browser reports is stored in one request, each step at the time
     const post = (records: unknown[]) => api(new Request("https://app.invalid/app/phones/phone-aaaa/timing", {
       method: "POST", headers: { origin: "https://app.invalid", "Content-Type": "application/json" }, body: JSON.stringify({ records }) }), "phone-aaaa");
     // Two presences 50 s apart in one batch are both kept: the 10 s presence limit uses the time each one happened.
-    assert.equal((await post([record({ ageMs: 55_000 }), record({ code: "first_painted", ageMs: 54_000 }), record({ ageMs: 5_000 })])).status, 204);
+    assert.equal((await post([record({ ageMs: 55_000 }), record({ durationMs: -1 }), record({ code: "first_painted", ageMs: 54_000 }), record({ ageMs: 5_000 })])).status, 204);
     const rows = (await f.database.execute({ sql: "SELECT code, json_extract(record, '$.startedAt') AS at FROM diagnostic_steps WHERE producer = 'browser' ORDER BY sequence", args: [] })).rows;
     assert.deepEqual(rows.map(row => row.code), ["presence", "first_painted", "presence"]);
     const age = Date.now() - Date.parse(String(rows[0]!.at));
@@ -210,20 +238,78 @@ test("local exports omit private linkage, timestamps, and rejected content; shut
   } finally { f.close(); }
 });
 
+function slowDiagnostics(database: ReturnType<typeof createClient>, blocked = () => true) {
+  let open!: () => void;
+  const gate = new Promise<void>(resolve => { open = resolve; });
+  const slow = new Proxy(database, { get(target, key) {
+    if (key === "transaction") return async (...args: Parameters<typeof target.transaction>) => {
+      if (blocked()) await gate;
+      return target.transaction(...args);
+    };
+    const value = Reflect.get(target, key);
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  return { slow, open };
+}
+
+test("a failed browser write can retry and a finished window only acknowledges existing milestones", async () => {
+  const f = await fixture();
+  try {
+    const observations = createPhoneObservations(f.database);
+    const phone = { userId: 1, id: "phone-aaaa" };
+    const attemptId = (await observations.issue(phone))!;
+    await f.store.settled();
+    const body = { attemptId, code: "first_painted", durationMs: 10, visible: true, reason: "none" };
+    await f.database.execute("CREATE TRIGGER fail_step BEFORE INSERT ON diagnostic_steps BEGIN SELECT RAISE(ABORT, 'test'); END");
+    assert.equal(await observations.ingest(phone, body), false);
+    await f.database.execute("DROP TRIGGER fail_step");
+    assert.equal(await observations.ingest(phone, body), true);
+    await f.store.finish(attemptId.split(".")[1], "succeeded");
+    assert.equal(await observations.ingest(phone, body), true);
+    const late = { ...body, code: "first_decoded" };
+    assert.equal(await observations.ingest(phone, late), false);
+    assert.equal(await observations.ingest(phone, late), false);
+    const rows = (await f.database.execute("SELECT sequence FROM diagnostic_steps WHERE producer = 'browser'")).rows;
+    assert.deepEqual(rows.map(row => row.sequence), [1]);
+  } finally { f.close(); }
+});
+
+test("browser steps validate in one transaction and reject a restart while queued", async () => {
+  const f = await fixture();
+  let transactions = 0;
+  let blocked = false;
+  const { slow, open } = slowDiagnostics(f.database, () => { transactions++; return blocked; });
+  const queue = createDiagnostics(slow);
+  try {
+    const observations = createPhoneObservations(slow);
+    const phone = { userId: 1, id: "phone-aaaa" };
+    const attemptId = await observations.issue(phone);
+    await queue.settled();
+    transactions = 0;
+    const body = { attemptId, code: "first_painted", durationMs: 10, visible: true, reason: "none" };
+    assert.equal(await observations.ingest(phone, { ...body, durationMs: -1 }), false);
+    assert.equal(transactions, 0);
+    assert.equal(await observations.ingest(phone, body), true);
+    assert.equal(transactions, 1);
+    const decoded = { ...body, code: "first_decoded" };
+    assert.deepEqual(await Promise.all([observations.ingest(phone, decoded), observations.ingest(phone, decoded)]), [true, true]);
+    blocked = true;
+    const pending = observations.ingest(phone, { ...body, code: "presence" });
+    await f.store.operation(1, phone.id, "resume", true);
+    await f.store.settled();
+    open();
+    assert.equal(await pending, false);
+    assert.equal(await observations.ingest(phone, body), false, "even a duplicate must match the current run");
+    const rows = (await f.database.execute("SELECT code FROM diagnostic_steps WHERE producer = 'browser' ORDER BY sequence")).rows;
+    assert.deepEqual(rows.map(row => row.code), ["first_painted", "first_decoded"]);
+  } finally { open(); await queue.settled(); f.close(); }
+});
+
 test("a slow diagnostics database never slows the user or agent request", async () => {
   const f = await fixture();
   try {
     // Every diagnostic transaction stays shut until the request is done. If the request waited, it would hang.
-    let open!: () => void;
-    const gate = new Promise<void>(resolve => { open = resolve; });
-    const slow = new Proxy(f.database, { get(target, key) {
-      if (key === "transaction") return async (...args: Parameters<typeof target.transaction>) => {
-        await gate;
-        return target.transaction(...args);
-      };
-      const value = Reflect.get(target, key);
-      return typeof value === "function" ? value.bind(target) : value;
-    } });
+    const { slow, open } = slowDiagnostics(f.database);
     const store = createDiagnostics(slow);
     const op = await store.operation(1, "phone-aaaa", "create");
     assert.equal(await store.scope(op, () => measure("github_create", async () => 7)), 7);
@@ -231,6 +317,91 @@ test("a slow diagnostics database never slows the user or agent request", async 
     await store.settled();
     assert.equal((await f.database.execute({ sql: "SELECT count(*) AS n FROM diagnostic_steps WHERE code = 'github_create' AND outcome = 'succeeded'", args: [] })).rows[0]?.n, 1);
   } finally { f.close(); }
+});
+
+test("ticket lookup reuses an active window while expired sessions finish in the background", async t => {
+  const f = await fixture();
+  let blocked = false;
+  const { slow, open } = slowDiagnostics(f.database, () => blocked);
+  const store = createDiagnostics(slow);
+  try {
+    await f.database.execute(`INSERT INTO phones (id, user_id, codespace_name, repo_full_name, machine, state, created_at)
+      VALUES ('phone-bbbb', 2, 'other-codespace', 'private/repo', 'machine', 'running', '${ts}')`);
+    const observations = phoneObservations(slow);
+    const owner = { userId: 1, id: "phone-aaaa" };
+    const issue = async () => {
+      const phone = await observations.streamPhone(owner.userId, owner.id);
+      assert.ok(phone);
+      return (await observations.issue(owner, phone.viewingCheck))!.split(".")[1];
+    };
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const old = (await observations.issue({ userId: 2, id: "phone-bbbb" }))!.split(".")[1]!;
+    await store.settled();
+    now += 10 * 60000;
+    const current = await issue();
+    await store.settled();
+    assert.equal(await observations.streamPhone(2, owner.id), undefined);
+    now += 6 * 60000;
+    blocked = true;
+    const resultBeforeCleanup = await Promise.race([issue(), new Promise(resolve => setImmediate(() => resolve("blocked")))]);
+    assert.equal(resultBeforeCleanup, current);
+    open();
+    await store.settled();
+    const result = await f.database.execute({ sql: "SELECT outcome FROM diagnostic_operations WHERE id = ?", args: [old] });
+    assert.equal(result.rows[0]?.outcome, "succeeded");
+    await store.operation(1, owner.id, "resume", true);
+    await store.settled();
+    assert.notEqual(await issue(), current, "a new phone run invalidates the cached session");
+  } finally { open(); await store.settled(); f.close(); }
+});
+
+test("the ticket lookup keeps the facts for the not-ready reply: keeping, failed stop, setup", async () => {
+  const f = await fixture();
+  try {
+    const observations = createPhoneObservations(f.database);
+    const api = createPhoneStreamApi({ user: async () => ({ id: 1, sessionId: "synthetic-hash" }),
+      phone: (userId, id) => observations.streamPhone(userId, id), open: async () => { throw new Error("not used"); } });
+    const reply = async () => {
+      const response = await api(new Request("https://app.invalid/app/phones/phone-aaaa/stream-ticket",
+        { method: "POST", headers: { origin: "https://app.invalid" } }), "phone-aaaa");
+      assert.equal(response.status, 409);
+      return await response.json() as { message: string; fix: { method: string; path: string } };
+    };
+    await f.database.executeMultiple(`UPDATE phones SET state = 'booting', android_state = 'idle';
+      INSERT INTO phone_keeps (phone_id, phase, requested_at) VALUES ('phone-aaaa', 'starting', '${ts}');`);
+    assert.match((await reply()).message, /renewing this phone's storage/);
+    await f.database.execute("DELETE FROM phone_keeps");
+    assert.match((await reply()).message, /starting/);
+    await f.database.execute("INSERT INTO phone_setup_attempts (phone_id, failed, attempt_id) VALUES ('phone-aaaa', 1, 'a')");
+    assert.equal((await observations.streamPhone(1, "phone-aaaa"))?.setup_failed, 1);
+    await f.database.execute({ sql: "UPDATE phones SET state = 'running', android_state = 'failed', android_error = ?", args: [STOP_UNCONFIRMED] });
+    const failedStop = await reply();
+    assert.match(failedStop.message, /Stop the phone again/);
+    assert.match(failedStop.fix.path, /\/stop$/);
+  } finally { f.close(); }
+});
+
+test("a second ticket before the first session is saved joins that session", async () => {
+  const f = await fixture();
+  const { slow, open } = slowDiagnostics(f.database);
+  try {
+    const observations = createPhoneObservations(slow);
+    const ticket = async () => {
+      const phone = await observations.streamPhone(1, "phone-aaaa");
+      return { active: phone!.viewingCheck.active, id: (await observations.issue({ userId: 1, id: "phone-aaaa" }, phone!.viewingCheck))!.split(".")[1] };
+    };
+    const first = await ticket();
+    const pending = ticket();
+    await new Promise(resolve => setImmediate(resolve));
+    open();
+    const second = await pending;
+    assert.equal(second.active, false, "the lookup ran before the insert");
+    assert.equal(second.id, first.id);
+    await createDiagnostics(slow).settled();
+    const rows = (await f.database.execute("SELECT count(*) AS n FROM diagnostic_operations WHERE kind = 'viewing_session'")).rows;
+    assert.equal(rows[0]?.n, 1);
+  } finally { open(); await createDiagnostics(slow).settled(); f.close(); }
 });
 
 test("a quiet viewing session ends from stored steps: succeeded, failed, or interrupted only when work was cut off", async () => {

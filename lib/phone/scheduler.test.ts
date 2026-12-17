@@ -163,6 +163,27 @@ test("sync passes follow the tiers: booting at 11 s, running at 61 s, stopped wa
   } finally { client.close(); }
 });
 
+test("budget and retention visit each eligible owner once even without a sync record", async () => {
+  const { client } = await database();
+  try {
+    await client.executeMultiple(`
+      INSERT INTO phones (id, user_id, codespace_name, repo_full_name, machine, state, created_at)
+        VALUES ('p4', 1, 's4', 'r/t', 'm', 'running', '2026-11-01');
+      UPDATE users SET blocked = 1 WHERE id = 2;
+      UPDATE phones SET codespace_name = 'pending:p3' WHERE id = 'p3';`);
+    const record: string[] = [];
+    const scheduler = createScheduler({ database: client, parts: fakeParts(record), clock: () => NOW, log: () => {} });
+    await scheduler.minute();
+    await scheduler.hourly();
+    assert.deepEqual(record, ["minute", "budget:1", "retention:1"]);
+    await client.execute("UPDATE phones SET state = 'deleted' WHERE user_id = 1");
+    record.length = 0;
+    await scheduler.minute();
+    await scheduler.hourly();
+    assert.deepEqual(record, ["minute"]);
+  } finally { client.close(); }
+});
+
 test("the minute pass writes the heartbeat that /api/health reads, and budget runs for each user", async () => {
   const { client } = await database();
   try {

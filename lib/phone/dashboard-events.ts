@@ -37,8 +37,7 @@ const DISPLAY_RETRY_MS = 60_000;
 const ACTION_REPLAY_MS = 60_000;
 
 export function dashboardEventReader(database: DatabaseQueries, session: Viewer, phone?: PhoneFeedOptions) {
-  let previousVersion: unknown;
-  let previousInstallVersion: unknown;
+  let previous: Versions = { version: undefined, snapshotVersion: undefined, installVersion: undefined };
   let snapshot: Snapshot | undefined;
   let installs: Record<string, AppInstall> = {};
   let links: Record<string, LinksSummary> = {};
@@ -56,8 +55,12 @@ export function dashboardEventReader(database: DatabaseQueries, session: Viewer,
   const read = async () => {
     const authorized = await readChangeVersions(database, session);
     if (!authorized) return undefined;
-    const plan = planReads({ version: previousVersion, installVersion: previousInstallVersion, hasSnapshot: snapshot !== undefined,
-      seeded: cursor !== undefined, moreActions, moreLog }, { version: authorized.version, installVersion: authorized.install_version }, phone !== undefined);
+    const versions = {
+      version: authorized.version, snapshotVersion: authorized.snapshot_version, installVersion: authorized.install_version,
+    };
+    const plan = planReads({
+      ...previous, hasSnapshot: snapshot !== undefined, seeded: cursor !== undefined, moreActions, moreLog,
+    }, versions, phone !== undefined);
     if (!plan.snapshot && !plan.pushed && !plan.actions && !plan.log) return HEARTBEAT;
 
     // An install push changes only install_version, so the costly phone reads are reused.
@@ -81,8 +84,7 @@ export function dashboardEventReader(database: DatabaseQueries, session: Viewer,
     snapshot = current;
     installs = nextInstalls;
     links = nextLinks;
-    previousVersion = authorized.version;
-    previousInstallVersion = authorized.install_version;
+    previous = versions;
     // The page renders the same key from the same data, so a reconnect with no change never renders.
     const message = { version: viewVersion(current.phones, current.syncError),
       changeKey: formatChangeKey(authorized.version, authorized.install_version), ...current, installs, links };
@@ -140,7 +142,9 @@ export function dashboardEventReader(database: DatabaseQueries, session: Viewer,
 export async function readChangeVersions(database: DatabaseQueries, session: Viewer) {
   const viewer = viewerSource(session.id);
   return (await database.execute({
-    sql: `SELECT COALESCE(c.version, 0) AS version, COALESCE(c.install_version, 0) AS install_version FROM ${viewer.table} s
+    sql: `SELECT COALESCE(c.version, 0) AS version,
+      COALESCE(c.version - c.event_version, 0) AS snapshot_version,
+      COALESCE(c.install_version, 0) AS install_version FROM ${viewer.table} s
       JOIN users u ON u.id = s.user_id LEFT JOIN user_changes c ON c.user_id = s.user_id
       WHERE s.id = ? AND s.user_id = ? AND u.blocked = 0 AND ${viewer.valid}`,
     args: [viewer.id, session.userId, new Date().toISOString()],
@@ -157,16 +161,19 @@ function formatChangeKey(version: unknown, installVersion: unknown): string {
   return `${String(version)}.${String(installVersion)}`;
 }
 
-export type ReadState = { version: unknown; installVersion: unknown; hasSnapshot: boolean; seeded: boolean; moreActions: boolean; moreLog: boolean };
+type Versions = { version: unknown; snapshotVersion: unknown; installVersion: unknown };
+export type ReadState = Versions & { hasSnapshot: boolean; seeded: boolean; moreActions: boolean; moreLog: boolean };
 
 /** Which reads one tick needs. Pure, so each rule has a direct test. */
-export function planReads(state: ReadState, current: { version: unknown; installVersion: unknown }, phone: boolean) {
-  const snapshot = current.version !== state.version || !state.hasSnapshot;
+export function planReads(state: ReadState, current: Versions, phone: boolean) {
+  const changed = current.version !== state.version;
+  // Event-only ticks still deliver actions and logs. A simultaneous phone change advances the difference.
+  const snapshot = !state.hasSnapshot || (phone ? current.snapshotVersion !== state.snapshotVersion : changed);
   // An install or links push changes only installVersion, so the costly phone reads are reused.
   const pushed = snapshot || current.installVersion !== state.installVersion;
   // Each adb row raises the version, so a quiet tab reads no actions.
   const feed = phone && state.seeded;
-  return { snapshot, pushed, seed: phone && !state.seeded, actions: feed && (snapshot || state.moreActions), log: feed && (snapshot || state.moreLog) };
+  return { snapshot, pushed, seed: phone && !state.seeded, actions: feed && (changed || state.moreActions), log: feed && (changed || state.moreLog) };
 }
 
 /** The wait before the next read of a phone page. `sinceActionMs`: time since the last agent action. */

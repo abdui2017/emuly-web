@@ -482,6 +482,8 @@ export function createPhoneAgentApi({ user, phones, phone, service, adb, uploadT
         if (stored.state !== "running" || stored.android_state !== "ready") {
           return notReady(id, stored);
         }
+        // TODO: Reduce screen-read timeouts and missing controls in phone/runner/ui-tree.mjs.
+        // Test scrolling, animations, WebViews and screens with TalkBack enabled.
         const response = await ui(identity.id, id, all, stored.codespace_name);
         let value: Record<string, unknown> = {};
         try { value = await response.json() as Record<string, unknown>; } catch {}

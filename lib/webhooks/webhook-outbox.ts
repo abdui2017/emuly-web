@@ -76,7 +76,10 @@ export function createWebhookOutbox({ database, decrypt, baseUrl, resolve, send 
     await transaction(database, async queries => {
       await queries.execute({ sql: `UPDATE webhook_deliveries SET attempt = attempt + 1, status = ?, duration_ms = ?, attempted_at = ?,
         state = ?, next_try_at = ? WHERE id = ?`, args: [status, Math.max(0, clock() - start), new Date(clock()).toISOString(), ok ? "ok" : delay === undefined ? "failed" : "pending", !ok && delay !== undefined ? new Date(clock() + delay).toISOString() : null, row.id] });
-      await queries.execute({ sql: "UPDATE webhooks SET failing_since = CASE WHEN ? THEN NULL ELSE COALESCE(failing_since, ?) END WHERE id = ?", args: [ok ? 1 : 0, new Date(clock()).toISOString(), row.webhook_id] });
+      // Check the current marker inside the transaction so overlapping deliveries preserve the first failure.
+      await queries.execute(ok
+        ? { sql: "UPDATE webhooks SET failing_since = NULL WHERE id = ? AND failing_since IS NOT NULL", args: [row.webhook_id] }
+        : { sql: "UPDATE webhooks SET failing_since = ? WHERE id = ? AND failing_since IS NULL", args: [new Date(clock()).toISOString(), row.webhook_id] });
     });
   }
   return async function flush(deliveryId?: string) {

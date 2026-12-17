@@ -13,8 +13,30 @@ function bumpDashboardVersion(owner: string, when = "1") {
     ON CONFLICT(user_id) DO UPDATE SET version = user_changes.version + 1;`;
 }
 
+function bumpEventVersion(owner: string, when = "1") {
+  // Events have no user foreign key. Cascading deletes can also run after the owner is gone.
+  return `INSERT INTO user_changes (user_id, version, event_version)
+    SELECT id, 1, 1 FROM users WHERE id = (${owner}) AND (${when})
+    ON CONFLICT(user_id) DO UPDATE SET version = user_changes.version + 1, event_version = user_changes.event_version + 1;`;
+}
+
 const oldPhoneOwner = "SELECT user_id FROM phones WHERE id = OLD.phone_id";
 const newPhoneOwner = "SELECT user_id FROM phones WHERE id = NEW.phone_id";
+
+/**
+ * Phone columns that a page shows but the first phone trigger (above) does not watch. Frozen, like that list.
+ * The runner updater saves the disk every 10 min, and the free space moves a little each time. Counting each
+ * save would wake idle tabs and keep their streams open, so the disk counts only when the low-storage notice
+ * can change: free space crosses 3 GB (LOW_DISK_GB), or it is low and the size moved by more than 256 MB,
+ * the total changed, or the old reading was over 30 min old, which hides the notice (STORAGE_FRESH_MS).
+ */
+const shownLaterColumns = ["runner_version", "image_version", "location", "writable_system", "writable_system_at"];
+const lowDisk = (row: string) => `(coalesce(${row}.disk_free_mb, 3072) < 3072)`;
+const laterPhoneChange = `${shownLaterColumns.map(column => `OLD.${column} IS NOT NEW.${column}`).join(" OR ")}
+      OR ${lowDisk("OLD")} <> ${lowDisk("NEW")}
+      OR (${lowDisk("NEW")} AND (abs(NEW.disk_free_mb - OLD.disk_free_mb) > 256 OR OLD.disk_total_mb IS NOT NEW.disk_total_mb
+        OR (NEW.disk_checked_at IS NOT NULL
+          AND coalesce(julianday(NEW.disk_checked_at) - julianday(OLD.disk_checked_at) > 30.0 / 1440, 1))))`;
 
 /** Ordered migrations. Index + 1 = PRAGMA user_version after it runs. Append only. */
 export const MIGRATIONS = [
@@ -629,4 +651,28 @@ export const MIGRATIONS = [
     PRIMARY KEY(user_id, day)
   );
   CREATE INDEX relay_upload_bytes_day ON relay_upload_bytes(day);`,
+  // Keep version compatible with existing streams. Only events advance both counters together.
+  `ALTER TABLE user_changes ADD COLUMN event_version INTEGER NOT NULL DEFAULT 0;
+  DROP TRIGGER dashboard_event_insert;
+  DROP TRIGGER dashboard_event_delete;
+  DROP TRIGGER dashboard_event_update;
+  CREATE TRIGGER dashboard_event_insert AFTER INSERT ON events BEGIN
+    ${bumpEventVersion("NEW.user_id")}
+  END;
+  CREATE TRIGGER dashboard_event_delete AFTER DELETE ON events BEGIN
+    ${bumpEventVersion("OLD.user_id")}
+  END;
+  CREATE TRIGGER dashboard_event_update AFTER UPDATE OF user_id, id ON events
+    WHEN OLD.user_id IS NOT NEW.user_id OR OLD.id IS NOT NEW.id
+  BEGIN
+    ${bumpEventVersion("NEW.user_id")}
+    ${bumpEventVersion("OLD.user_id", "OLD.user_id IS NOT NEW.user_id")}
+  END;`,
+  // A phone page reuses its phone data when only an event arrives, so each shown column must raise the version itself.
+  `CREATE TRIGGER dashboard_phone_update_later
+    AFTER UPDATE OF ${shownLaterColumns.join(", ")}, disk_free_mb, disk_total_mb, disk_checked_at ON phones
+    WHEN ${laterPhoneChange}
+  BEGIN
+    ${bumpDashboardVersion("NEW.user_id")}
+  END;`,
 ];

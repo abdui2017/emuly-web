@@ -14,6 +14,7 @@ import { hasOutdatedAgent } from "../../lib/data/agents";
 import { latestVersions } from "../../lib/client-outdated";
 import { UPDATE_PROMPT } from "../../lib/update-prompt";
 import { CHANGELOG } from "../../lib/changelog";
+import { optionalRead } from "../../lib/optional-read";
 
 /** Console shell wrapper + mobile tabbar (board 05).
     Topbars are rendered per page (dashboard nav vs phone breadcrumb). */
@@ -23,12 +24,12 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
 
 async function AuthenticatedShell({ children }: { children: React.ReactNode }) {
   const user = await requireUser();
-  const [hooks, autoStops, outdated] = await Promise.all([webhookControl().list(user.id), unreadAutoStops(asyncDb(), user.id),
-    hasOutdatedAgent(asyncDb(), user.id, latestVersions()).catch((error: unknown) => {
-      // The update tab is optional, so the page still loads. Log the class of error only, never row data.
-      console.error(`outdated-agent-check-failed: ${error instanceof Error ? error.name : "unknown"}`);
-      return false;
-    })]);
+  // Banners only: a failed read hides its banner, and the page still loads.
+  const [hooks = [], autoStops = [], outdated = false] = await Promise.all([
+    optionalRead("webhooks", webhookControl().list(user.id)),
+    optionalRead("auto-stop notices", unreadAutoStops(asyncDb(), user.id)),
+    optionalRead("outdated agent", hasOutdatedAgent(asyncDb(), user.id, latestVersions())),
+  ]);
   const userJot = userJotConfig();
   const disabledWebhooks = hooks.filter(hook => !hook.enabled && hook.failing_since);
   return (

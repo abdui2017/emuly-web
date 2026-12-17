@@ -14,7 +14,7 @@ import { GitHubError, type Codespace, type createGitHubClient } from "../github/
 import { assertMutationRate } from "../data/rate-limit.ts";
 import { emitEvent, type EventEmitter } from "../data/events.ts";
 import type { Client } from "@libsql/client";
-import { ACTIVE_GITHUB_STATES, decidePhoneTransition, decideRunChanges, nextState, START_PENDING_DETAIL } from "./phone-lifecycle.ts";
+import { ACTIVE_GITHUB_STATES, decidePhoneTransition, decideRunChanges, nextState, phoneState, START_PENDING_DETAIL, STOP_GRACE_MS } from "./phone-lifecycle.ts";
 import { candidatePhoneName, PHONE_ID } from "../shared/phone-name.ts";
 import { createDiagnostics, measure, newDiagnosticId } from "../diagnostics/diagnostics.ts";
 import { createStateCounts, stateErrorOf, type StateReason } from "../diagnostics/state-usage.ts";
@@ -27,7 +27,8 @@ type StoredPhone = {
   retention_min: number; last_started_at: string | null; last_stopped_at: string | null;
   cores: number | null; machine: string; idle_timeout_min: number; provider_idle_min?: number | null; device_preset?: string; play_store?: number;
   retention_at: string | null;
-  stop_reason: string | null;
+  stop_reason: string | null; location: string | null;
+  android_state: string; android_error: string | null;
 };
 import { PhoneInputError, PhoneStateError } from "./phone-errors.ts";
 import { STOP_UNCONFIRMED } from "./phone-stage.ts";
@@ -426,31 +427,56 @@ export function createPhoneService({ database, github, clock = Date.now, maxPhon
     if (changes.create) await queries.execute({ sql: "INSERT INTO runs (phone_id, cores, started_at, source) VALUES (?, ?, ?, ?)", args: [previous.id, changes.create.cores, changes.create.startedAt, source] });
   }
 
-  async function applyStored(userId: number, id: string, codespace: Codespace, source: string, queries: DatabaseQueries) {
-    const previous = await phone(userId, id, queries);
-    const isKeeping = await keeping(id, queries);
-    const android = (await queries.execute({ sql: "SELECT android_state FROM phones WHERE id = ?", args: [id] })).rows[0];
-    const failedSetup = (await queries.execute({ sql: "SELECT failed FROM phone_setup_attempts WHERE phone_id = ?", args: [id] })).rows[0]?.failed === 1;
-    const stopRow = (await queries.execute({ sql: `SELECT ts FROM events WHERE phone_id = ? AND kind = 'step'
-      AND message = 'stop accepted' ORDER BY ts DESC, id DESC LIMIT 1`, args: [id] })).rows[0];
-    const stopTs = stopRow ? Date.parse(String(stopRow.ts)) : NaN;
+  async function applyStored(userId: number, id: string, codespace: Codespace, source: string, queries: DatabaseQueries, expectedState?: string) {
+    if (!PHONE_ID.test(id)) throw new PhoneInputError("Invalid phone ID");
+    const now = clock();
+    // CASE keeps the event search off the normal path. Only a booting observation can contradict a recent stop.
+    const cutoff = phoneState(codespace.state) === "booting" ? new Date(now - STOP_GRACE_MS).toISOString() : null;
+    const previous = (await queries.execute({ sql: `SELECT p.id, p.codespace_name, p.state, p.state_detail,
+        p.retention_min, p.last_started_at, p.last_stopped_at, p.cores, p.machine, p.idle_timeout_min,
+        p.provider_idle_min, p.retention_at, p.stop_reason, p.location, p.android_state, p.android_error,
+        EXISTS (SELECT 1 FROM phone_keeps WHERE phone_id = p.id) AS keeping,
+        EXISTS (SELECT 1 FROM phone_setup_attempts WHERE phone_id = p.id AND failed = 1) AS failed_setup,
+        CASE WHEN p.state = 'stopping' AND ?1 IS NOT NULL THEN (
+          SELECT ts FROM events WHERE phone_id = p.id AND ts > ?1 AND kind = 'step'
+            AND message = 'stop accepted' ORDER BY ts DESC LIMIT 1
+        ) END AS stop_ts
+      FROM phones p WHERE p.user_id = ?2 AND p.id = ?3 AND p.state != 'deleted'`,
+      args: [cutoff, userId, id] })).rows[0] as unknown as
+        (StoredPhone & { keeping: number; failed_setup: number; stop_ts: string | null }) | undefined;
+    if (!previous) throw new PhoneStateError("not_found", "Phone not found");
+    // A concurrent start or stop can make the GitHub snapshot stale before sync acquires the lease.
+    if (expectedState !== undefined && previous.state !== expectedState) return;
+    const isKeeping = previous.keeping === 1;
+    const failedSetup = previous.failed_setup === 1;
+    const stopTs = previous.stop_ts ? Date.parse(previous.stop_ts) : NaN;
     const { state, detail, lastStarted, lastStopped, retention } = decidePhoneTransition({
-      previous, codespace, androidState: String(android?.android_state ?? ""),
+      previous, codespace, androidState: previous.android_state,
       setupAvailable: Boolean(setup), setupFailure: failedSetup ? previous.state_detail ?? SETUP_FAILURE_DETAIL : undefined,
-      stopRequestedAt: Number.isFinite(stopTs) ? stopTs : null, now: clock(),
+      stopRequestedAt: Number.isFinite(stopTs) ? stopTs : null, now,
     });
-    if (["stopped", "error"].includes(previous.state) && state === "booting") {
-      await queries.execute({ sql: "UPDATE phones SET stop_reason = NULL WHERE id = ?", args: [id] });
+    await trackRun(previous, codespace, state, source, queries);
+    const resetAndroid = ["stopped", "deleted", "stopping"].includes(state);
+    if (resetAndroid) {
+      await queries.execute({ sql: "DELETE FROM phone_setup_attempts WHERE phone_id = ?", args: [id] });
     }
 
-    await trackRun(previous, codespace, state, source, queries);
-    if (["stopped", "deleted", "stopping"].includes(state)) {
-      await queries.execute({ sql: "DELETE FROM phone_setup_attempts WHERE phone_id = ?", args: [id] });
-      await queries.execute({ sql: "UPDATE phones SET android_state = 'idle', android_error = NULL WHERE id = ?", args: [id] });
+    // Compare the values we would persist, including metadata GitHub may omit on a later sync.
+    const cores = codespace.machine?.cpus ?? previous.cores;
+    const location = codespace.location || previous.location;
+    const androidState = resetAndroid ? "idle" : previous.android_state;
+    const androidError = resetAndroid ? null : previous.android_error;
+    const clearReason = (state === "stopped" && previous.state !== state)
+      || (state === "booting" && ["stopped", "error"].includes(previous.state));
+    const stopReason = clearReason ? null : previous.stop_reason;
+    if (state !== previous.state || detail !== previous.state_detail || lastStarted !== previous.last_started_at
+      || lastStopped !== previous.last_stopped_at || retention !== previous.retention_at || cores !== previous.cores
+      || location !== previous.location || androidState !== previous.android_state || androidError !== previous.android_error) {
+      await queries.execute({ sql: `UPDATE phones SET state = ?, state_detail = ?, last_started_at = ?, last_stopped_at = ?,
+        retention_at = ?, cores = ?, location = ?, android_state = ?, android_error = ?, stop_reason = ?
+        WHERE user_id = ? AND id = ?`,
+        args: [state, detail, lastStarted, lastStopped, retention, cores, location, androidState, androidError, stopReason, userId, id] });
     }
-    await queries.execute({ sql: `UPDATE phones SET state = ?, state_detail = ?, last_started_at = ?, last_stopped_at = ?,
-      retention_at = ?, cores = COALESCE(?, cores), location = COALESCE(?, location) WHERE user_id = ? AND id = ?`,
-      args: [state, detail, lastStarted, lastStopped, retention, codespace.machine?.cpus ?? null, codespace.location || null, userId, id] });
     if (previous.state !== state) {
       // Diagnostics (anonymous): poller.ts and reconcile.ts change state only through apply(), so this counts their changes too.
       const reason: StateReason = state === "error" ? "error" : isKeeping ? "retention"
@@ -467,12 +493,11 @@ export function createPhoneService({ database, github, clock = Date.now, maxPhon
         reason: isKeeping ? "retention" : previous.stop_reason ?? (source === "reconciled" ? "github" : "user"),
         ...(state === "error" ? { message: detail } : {}),
       } }, queries);
-      if (state === "stopped") await queries.execute({ sql: "UPDATE phones SET stop_reason = NULL WHERE id = ?", args: [id] });
     }
     return () => {
       if (["stopped", "error"].includes(previous.state) && state === "booting") void diagnostics.operation(userId, id, "resume");
       if (codespace.state === "Available" && previous.state !== "running") void diagnostics.providerAvailable(userId, id);
-      if (["stopped", "deleted", "stopping"].includes(state)) {
+      if (resetAndroid) {
         if (["ShuttingDown", "Shutdown", "Deleted", "Failed"].includes(codespace.state)) {
           void diagnostics.observeStop(userId, id, { state: codespace.state, idleTimeoutMin: previous.provider_idle_min ?? previous.idle_timeout_min, lastUsedAt: codespace.last_used_at });
         }
@@ -484,9 +509,11 @@ export function createPhoneService({ database, github, clock = Date.now, maxPhon
     };
   }
 
-  async function apply(userId: number, id: string, codespace: Codespace, source = "emuly") {
-    const afterCommit = await transaction(database, queries => applyStored(userId, id, codespace, source, queries));
+  async function apply(userId: number, id: string, codespace: Codespace, source = "emuly", expectedState?: string) {
+    const afterCommit = await transaction(database, queries => applyStored(userId, id, codespace, source, queries, expectedState));
+    if (!afterCommit) return false;
     afterCommit();
+    return true;
   }
 
   /** After GitHub accepts a stop, watch until Shutdown, so "stopped" (and phone.stopped) comes in seconds, not at the next poller run. */
@@ -588,11 +615,16 @@ export function createPhoneService({ database, github, clock = Date.now, maxPhon
         operationId.value = await diagnostics.operation(userId, id, "resume");
         const result = await diagnostics.scope(operationId.value, () => measure("github_start", () => github.startCodespace(userId, id)));
         // Show the start at once; the transition keeps "booting" while GitHub still reports Shutdown.
+        const startedAt = iso();
         const started = await database.execute({ sql: `UPDATE phones SET state = 'booting', state_detail = ?, last_started_at = ?
-          WHERE user_id = ? AND id = ? AND state IN ('stopped', 'error')`, args: [START_PENDING_DETAIL, iso(), userId, id] });
-        // Diagnostics (anonymous): a requested start. The time counted is how long the phone was stopped.
-        if (started.rowsAffected) states.record({ from: stored.state, to: "booting", reason: "user", since: stored.last_stopped_at });
-        await database.execute({ sql: "UPDATE phones SET last_started_at = ? WHERE user_id = ? AND id = ?", args: [iso(), userId, id] });
+          WHERE user_id = ? AND id = ? AND state IN ('stopped', 'error')`, args: [START_PENDING_DETAIL, startedAt, userId, id] });
+        if (started.rowsAffected) {
+          states.record({ from: stored.state, to: "booting", reason: "user", since: stored.last_stopped_at });
+        } else {
+          // Reconciliation may have moved the phone on while GitHub accepted the start.
+          await database.execute({ sql: "UPDATE phones SET last_started_at = ? WHERE user_id = ? AND id = ?",
+            args: [startedAt, userId, id] });
+        }
         if (result) { observed = result.state; await apply(userId, id, result); }
       }
       await event(userId, id, "step", "start accepted");
@@ -695,8 +727,8 @@ export function createPhoneService({ database, github, clock = Date.now, maxPhon
         disconnect?.(userId, id, stored.codespace_name);
   }
 
-  async function keeping(id: string, queries: DatabaseQueries = database) {
-    return (await queries.execute({ sql: "SELECT * FROM phone_keeps WHERE phone_id = ?", args: [id] })).rows[0] as unknown as
+  async function keeping(id: string) {
+    return (await database.execute({ sql: "SELECT * FROM phone_keeps WHERE phone_id = ?", args: [id] })).rows[0] as unknown as
       { phase: string; requested_at: string; attempted_at: string | null } | undefined;
   }
 
@@ -1007,8 +1039,7 @@ export function createPhoneService({ database, github, clock = Date.now, maxPhon
         const lock = space ? await busy.acquire(row.id) : null;
         if (space && lock) {
           try {
-            if ((await phone(userId, row.id)).state !== row.state) continue;
-            await apply(userId, row.id, space, "reconciled");
+            if (!await apply(userId, row.id, space, "reconciled", row.state)) continue;
             // advanceKeep records its own error event. One failing keep must not stop the other phones' sync.
             await advanceKeep(userId, row.id, space).catch(error => {
               console.error(`[sync] ${row.id}: keep failed`, error instanceof Error ? error.name : "unknown");
