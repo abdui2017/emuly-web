@@ -3,6 +3,7 @@ import type { ViewingCheck } from "./phone-observation.ts";
 import { NO_STORE, apiError } from "../http.ts";
 import { crossOrigin } from "../auth/origin.ts";
 import { phoneNotReady } from "./phone-not-ready.ts";
+import type { PhoneFacts } from "./phone-stage.ts";
 import { issueStreamTicket } from "./phone-stream-ticket.ts";
 
 type Identity = { id: number; sessionId: string };
@@ -10,7 +11,7 @@ type Direct = (input: { userId: number; phoneId: string; codespaceName: string; 
   Promise<{ url: string; ticket: string } | undefined>;
 const QUALITIES = new Set(["auto", "sharp", "saver"]);
 type Lease = Awaited<ReturnType<Parameters<typeof issueStreamTicket>[0]["open"]>>;
-type StoredPhone = { viewingCheck?: ViewingCheck; state: string; android_state: string; codespace_name?: string | null; android_started_at?: string | null };
+type StoredPhone = PhoneFacts & { viewingCheck?: ViewingCheck; android_state: string; codespace_name?: string | null; android_started_at?: string | null };
 const EMPTY_ERRORS: Record<number, [string, string]> = {
   400: ["invalid_input", "The request body is not valid."], 401: ["unauthorized", "Sign in again."],
   403: ["forbidden", "This request must come from the Emuly page."], 404: ["not_found", "Phone not found."],

@@ -3,6 +3,8 @@ import { test } from "node:test";
 import { createClient, type DatabaseQueries } from "../data/async-database.ts";
 import { migrateHosted } from "../data/hosted-migrations.ts";
 import { eventStream, HEARTBEAT } from "../shared/event-stream.ts";
+import { LOW_DISK_GB } from "../shared/phone-images.ts";
+import { STORAGE_FRESH_MS } from "./storage-state.ts";
 import { changeKey, dashboardEventReader } from "./dashboard-events.ts";
 
 const session = { id: "test-session", userId: 1, expiresAt: "9999-01-01T00:00:00.000Z" };
@@ -220,6 +222,54 @@ test("event-only phone ticks reuse snapshots while mixed changes still refresh t
   await database.execute("DELETE FROM sessions");
   assert.equal(await read(), undefined);
   assert.equal(calls, 1);
+});
+
+test("the phone stream sends a shown phone column that changes alone", async t => {
+  const database = await fixture(t);
+  await database.execute(createPhone);
+  const { read, next } = phoneReader(database);
+  let last = await next();
+  for (const [column, value] of [["runner_version", 95], ["image_version", 3], ["location", "EastUs"],
+    ["writable_system", 1], ["writable_system_at", "2026-11-08"]] as const) {
+    const write = { sql: `UPDATE phones SET ${column} = ?`, args: [value] };
+    await database.execute(write);
+    const message = await next();
+    assert.equal(message.phones[0]![column], value);
+    assert.notEqual(message.version, last.version, `${column} renders the page`);
+    last = message;
+    await database.execute(write);
+    assert.equal(await read(), HEARTBEAT, `the same ${column} again is quiet`);
+  }
+});
+
+test("a disk reading moves the phone stream only when the low-storage notice can change", async t => {
+  const database = await fixture(t);
+  await database.execute(createPhone);
+  const { read, next } = phoneReader(database);
+  await next();
+  const low = LOW_DISK_GB * 1024;
+  let at = Date.parse("2026-11-08T00:00:00.000Z");
+  const save = async (free: number, waitMs = 10 * 60_000, total = 31_000) => {
+    at += waitMs;
+    await database.execute({ sql: "UPDATE phones SET disk_free_mb = ?, disk_total_mb = ?, disk_checked_at = ?",
+      args: [free, total, new Date(at).toISOString()] });
+  };
+  const quiet = async (reason: string) => assert.equal(await read(), HEARTBEAT, reason);
+  const shown = async (free: number) => assert.equal((await next()).phones[0]!.disk_free_mb, free);
+
+  await save(9000); await quiet("the first reading, with enough space");
+  await save(8000); await quiet("enough space: no notice");
+  await save(low); await quiet("exactly the limit is not low");
+  await save(low - 1); await shown(low - 1);
+  await save(low - 50); await quiet("a small move of a low disk");
+  await save(low - 400); await shown(low - 400);
+  await save(low - 400, STORAGE_FRESH_MS - 1000); await quiet("the last reading was still fresh");
+  await save(low - 400, STORAGE_FRESH_MS + 1000); await shown(low - 400);
+  await save(low - 400, 1000, 62_000); await shown(low - 400);
+  await save(low); await shown(low);
+  await database.execute("UPDATE phones SET disk_free_mb = NULL, disk_checked_at = NULL");
+  await quiet("no reading and enough space show the same");
+  await save(100); await shown(100);
 });
 
 test("the phone stream sends only new actions of its own phone, and only after a version change", async t => {

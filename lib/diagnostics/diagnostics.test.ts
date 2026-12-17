@@ -7,6 +7,8 @@ import { createDiagnostics, diagnosticHealth, measure, writeFailureClass } from 
 import { diagnosticReport } from "./diagnostic-reports.ts";
 import { createPhoneObservations, phoneObservations } from "../phone/phone-observation.ts";
 import { createDiagnosticBrowserApi } from "./diagnostic-browser-api.ts";
+import { createPhoneStreamApi } from "../phone/phone-stream-api.ts";
+import { STOP_UNCONFIRMED } from "../phone/phone-stage.ts";
 
 const ts = "2026-11-08T00:00:00.000Z";
 const record: Step = { stepId: "a".repeat(32), producer: "setup", producerRunId: "b".repeat(32), sequence: 1,
@@ -352,6 +354,54 @@ test("ticket lookup reuses an active window while expired sessions finish in the
     await store.settled();
     assert.notEqual(await issue(), current, "a new phone run invalidates the cached session");
   } finally { open(); await store.settled(); f.close(); }
+});
+
+test("the ticket lookup keeps the facts for the not-ready reply: keeping, failed stop, setup", async () => {
+  const f = await fixture();
+  try {
+    const observations = createPhoneObservations(f.database);
+    const api = createPhoneStreamApi({ user: async () => ({ id: 1, sessionId: "synthetic-hash" }),
+      phone: (userId, id) => observations.streamPhone(userId, id), open: async () => { throw new Error("not used"); } });
+    const reply = async () => {
+      const response = await api(new Request("https://app.invalid/app/phones/phone-aaaa/stream-ticket",
+        { method: "POST", headers: { origin: "https://app.invalid" } }), "phone-aaaa");
+      assert.equal(response.status, 409);
+      return await response.json() as { message: string; fix: { method: string; path: string } };
+    };
+    await f.database.executeMultiple(`UPDATE phones SET state = 'booting', android_state = 'idle';
+      INSERT INTO phone_keeps (phone_id, phase, requested_at) VALUES ('phone-aaaa', 'starting', '${ts}');`);
+    assert.match((await reply()).message, /renewing this phone's storage/);
+    await f.database.execute("DELETE FROM phone_keeps");
+    assert.match((await reply()).message, /starting/);
+    await f.database.execute("INSERT INTO phone_setup_attempts (phone_id, failed, attempt_id) VALUES ('phone-aaaa', 1, 'a')");
+    assert.equal((await observations.streamPhone(1, "phone-aaaa"))?.setup_failed, 1);
+    await f.database.execute({ sql: "UPDATE phones SET state = 'running', android_state = 'failed', android_error = ?", args: [STOP_UNCONFIRMED] });
+    const failedStop = await reply();
+    assert.match(failedStop.message, /Stop the phone again/);
+    assert.match(failedStop.fix.path, /\/stop$/);
+  } finally { f.close(); }
+});
+
+test("a second ticket before the first session is saved joins that session", async () => {
+  const f = await fixture();
+  const { slow, open } = slowDiagnostics(f.database);
+  try {
+    const observations = createPhoneObservations(slow);
+    const ticket = async () => {
+      const phone = await observations.streamPhone(1, "phone-aaaa");
+      return { active: phone!.viewingCheck.active, id: (await observations.issue({ userId: 1, id: "phone-aaaa" }, phone!.viewingCheck))!.split(".")[1] };
+    };
+    const first = await ticket();
+    const pending = ticket();
+    await new Promise(resolve => setImmediate(resolve));
+    open();
+    const second = await pending;
+    assert.equal(second.active, false, "the lookup ran before the insert");
+    assert.equal(second.id, first.id);
+    await createDiagnostics(slow).settled();
+    const rows = (await f.database.execute("SELECT count(*) AS n FROM diagnostic_operations WHERE kind = 'viewing_session'")).rows;
+    assert.equal(rows[0]?.n, 1);
+  } finally { open(); await createDiagnostics(slow).settled(); f.close(); }
 });
 
 test("a quiet viewing session ends from stored steps: succeeded, failed, or interrupted only when work was cut off", async () => {

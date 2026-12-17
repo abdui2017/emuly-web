@@ -37,6 +37,7 @@ import { visibleStorageState } from "@/lib/phone/storage-state";
 import { PhoneLinks } from "@/components/phone/phone-links";
 import { AgentTasks } from "@/components/phone/agent-tasks";
 import { env } from "../../../../../lib/env";
+import { optionalRead } from "../../../../../lib/optional-read";
 import { devicePreset, isWide, screenAspect } from "../../../../../lib/shared/device-presets";
 
 // A Stop server action may call the runner three times, up to 80 s each.
@@ -72,6 +73,9 @@ export default function PhonePage(props: Props) {
   return <Suspense fallback={<Loading />}><PhoneContent {...props} /></Suspense>;
 }
 
+/** Never a real view version (those are 0 or more), so the first stream message renders the page again. */
+const UNKNOWN_VERSION = -1;
+
 async function StoredPhone({ phone, user, search }: {
   phone: Phone;
   user: { id: number; login: string; initials: string; avatarUrl: string | null; authKind: "session" | "agent" };
@@ -93,17 +97,17 @@ async function StoredPhone({ phone, user, search }: {
   const androidBooting = phone.state === "running" && phone.android_state === "booting";
   const inProgress = Boolean(phone.keeping) || ["pending", "booting", "stopping"].includes(phone.state);
   // Start reads together. Only the saved quality should hold up a ready screen.
-  const savedQuality = screenReady ? streamQuality(asyncDb(), user.id) : undefined;
+  const savedQuality = screenReady ? optionalRead("quality", streamQuality(asyncDb(), user.id)) : undefined;
   const sync = lastSyncError(user.id);
-  const phones = listPhones(user.id);
-  const history = tab === "log" || androidBooting || inProgress ? phoneEvents(user.id, phone.id) : Promise.resolve([]);
-  const links = linksPush && phone.state === "running" ? storedLinks(asyncDb(), user.id, phone.id) : Promise.resolve(null);
+  const phones = optionalRead("phone list", listPhones(user.id));
+  const history = tab === "log" || androidBooting || inProgress ? optionalRead("activity log", phoneEvents(user.id, phone.id)) : Promise.resolve([]);
+  const links = linksPush && phone.state === "running" ? optionalRead("links", storedLinks(asyncDb(), user.id, phone.id)) : Promise.resolve(null);
   const star = screenReady ? starPrompt(asyncDb(), user.id).catch(() => false) : null;
   const mood = screenReady ? "ready" as const : phone.state === "stopped" && !phone.keeping ? "stopped" as const
     : inProgress || androidBooting ? "starting" as const : null;
   return <>
     <Suspense fallback={null}>
-      {phones.then(items => <KeyboardTools phones={items.map(item => ({ id: item.id, name: item.name }))} />)}
+      {phones.then(items => <KeyboardTools phones={(items ?? [phone]).map(item => ({ id: item.id, name: item.name }))} />)}
     </Suspense>
     <Topbar breadcrumb={["Phones", phone.name]}>
       <Avatar initials={user.initials} login={user.login} avatarUrl={user.avatarUrl} />
@@ -112,7 +116,7 @@ async function StoredPhone({ phone, user, search }: {
       {/* Always open: the stream carries agent actions. A sync error only turns the page refresh off. */}
       <Suspense fallback={null}>
         {Promise.all([phones, sync]).then(([items, syncError]) =>
-          <PhoneRefresh phoneId={phone.id} version={viewVersion(items, syncError)} active={items.some(item => ACTIVE_STATES.has(item.state))} refresh={!syncError || syncError.kind === "other"} />)}
+          <PhoneRefresh phoneId={phone.id} version={items ? viewVersion(items, syncError) : UNKNOWN_VERSION} active={(items ?? [phone]).some(item => ACTIVE_STATES.has(item.state))} refresh={!syncError || syncError.kind === "other"} />)}
       </Suspense>
       <h1 className={s.srOnly}>Phone details</h1>
       <Suspense fallback={null}>
@@ -124,9 +128,9 @@ async function StoredPhone({ phone, user, search }: {
         {!screenReady && <div className={s.sleepPhone} data-kind={status.kind} data-step={phone.keeping ? "keeping" : phone.state === "running" ? `android-${phone.android_state}` : phone.state} aria-hidden><i />{status.kind === "stopped" && <><span>z</span><span>z</span></>}</div>}
                 {!screenReady && <h2>{status.title}</h2>}
         {(androidBooting || inProgress) && history.then(events => {
-          const stepStarted = androidBooting ? phone.android_started_at : events[0]?.at ?? null;
+          const stepStarted = androidBooting ? phone.android_started_at : events?.[0]?.at ?? null;
           // When the person (or an agent) clicked Create or Wake: the newest such event.
-          const runStarted = events.find(e => /^(create|start) requested\b/.test(e.parts.map(p => p.value).join("")))?.at ?? null;
+          const runStarted = events?.find(e => /^(create|start) requested\b/.test(e.parts.map(p => p.value).join("")))?.at ?? null;
           return <AndroidElapsed key={stepStarted ?? "none"} started={stepStarted} total={runStarted} />;
         })}
         {phone.state === "running" && phone.android_state === "failed" && <p>{phone.android_error}</p>}
@@ -150,12 +154,15 @@ async function StoredPhone({ phone, user, search }: {
         <section role="tabpanel" className={s.tabPanel} id={`panel-${tab}`} aria-labelledby={`tab-${tab}`} tabIndex={0}>
         {tab === "danger" ? <DangerPanel phoneName={phone.id} /> : tab === "apps" ? <PhoneApps key={phone.id} id={phone.id} ready={screenReady} push={installPushOn(phone.runner_version, runnerEventsUrl(process.env.EMULY_BASE_URL))} /> :
           <Suspense fallback={<p role="status">Loading activity…</p>}>
-            {history.then(rows => <PhoneLog key={phone.id} phoneId={phone.id} rows={rows} running={`Current status: ${status.title}`} />)}
+            {history.then(rows => rows
+              ? <PhoneLog key={phone.id} phoneId={phone.id} rows={rows} running={`Current status: ${status.title}`} />
+              : <p role="status">The activity log did not load. Reload the page to try again.</p>)}
           </Suspense>}
         </section>
         <HostSpecs rows={[["Screen", devicePreset(phone.device_preset)?.short ?? "Generic"], ["System", phone.play_store === 1 ? "Google Play" : "Full access"], ...hostRows, ["Idle stop", idleLabel(phone.idle_timeout_min)]]} warn={storage ? ["Disk"] : []} />
         <Suspense fallback={<p role="status">Loading links…</p>}>
-          {links.then(stored => <PhoneLinks id={phone.id} running={phone.state === "running"} push={linksPush} stored={stored} />)}
+          {/* With no stored links, the panel asks the runner once. */}
+          {links.then(stored => <PhoneLinks id={phone.id} running={phone.state === "running"} push={linksPush} stored={stored ?? null} />)}
         </Suspense>
         <p className={s.fineprint}><a href="https://docs.github.com/en/codespaces/setting-your-user-preferences/setting-your-timeout-period-for-github-codespaces" target="_blank" rel="noreferrer">GitHub timeout settings</a></p>
       </div>

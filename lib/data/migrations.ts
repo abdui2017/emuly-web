@@ -23,6 +23,21 @@ function bumpEventVersion(owner: string, when = "1") {
 const oldPhoneOwner = "SELECT user_id FROM phones WHERE id = OLD.phone_id";
 const newPhoneOwner = "SELECT user_id FROM phones WHERE id = NEW.phone_id";
 
+/**
+ * Phone columns that a page shows but the first phone trigger (above) does not watch. Frozen, like that list.
+ * The runner updater saves the disk every 10 min, and the free space moves a little each time. Counting each
+ * save would wake idle tabs and keep their streams open, so the disk counts only when the low-storage notice
+ * can change: free space crosses 3 GB (LOW_DISK_GB), or it is low and the size moved by more than 256 MB,
+ * the total changed, or the old reading was over 30 min old, which hides the notice (STORAGE_FRESH_MS).
+ */
+const shownLaterColumns = ["runner_version", "image_version", "location", "writable_system", "writable_system_at"];
+const lowDisk = (row: string) => `(coalesce(${row}.disk_free_mb, 3072) < 3072)`;
+const laterPhoneChange = `${shownLaterColumns.map(column => `OLD.${column} IS NOT NEW.${column}`).join(" OR ")}
+      OR ${lowDisk("OLD")} <> ${lowDisk("NEW")}
+      OR (${lowDisk("NEW")} AND (abs(NEW.disk_free_mb - OLD.disk_free_mb) > 256 OR OLD.disk_total_mb IS NOT NEW.disk_total_mb
+        OR (NEW.disk_checked_at IS NOT NULL
+          AND coalesce(julianday(NEW.disk_checked_at) - julianday(OLD.disk_checked_at) > 30.0 / 1440, 1))))`;
+
 /** Ordered migrations. Index + 1 = PRAGMA user_version after it runs. Append only. */
 export const MIGRATIONS = [
   `
@@ -652,5 +667,12 @@ export const MIGRATIONS = [
   BEGIN
     ${bumpEventVersion("NEW.user_id")}
     ${bumpEventVersion("OLD.user_id", "OLD.user_id IS NOT NEW.user_id")}
+  END;`,
+  // A phone page reuses its phone data when only an event arrives, so each shown column must raise the version itself.
+  `CREATE TRIGGER dashboard_phone_update_later
+    AFTER UPDATE OF ${shownLaterColumns.join(", ")}, disk_free_mb, disk_total_mb, disk_checked_at ON phones
+    WHEN ${laterPhoneChange}
+  BEGIN
+    ${bumpDashboardVersion("NEW.user_id")}
   END;`,
 ];

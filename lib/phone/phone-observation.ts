@@ -46,7 +46,9 @@ export function createPhoneObservations(database: Client) {
     }
     if (w) {
       // A concurrent request may have replaced the window since the phone lookup.
-      const active = checked && checked.operationId === w.operationId ? checked.active : await store.active(w.operationId, phone.userId, phone.id);
+      // Only "active" is trusted: the lookup skips the write queue, so a session whose insert still waits there
+      // looks ended. store.active runs in that queue, after the insert.
+      const active = (checked?.active && checked.operationId === w.operationId) || await store.active(w.operationId, phone.userId, phone.id);
       if (!active) { viewing.delete(key); w = undefined; }
     }
     if (!w) {
@@ -98,10 +100,13 @@ export function createPhoneObservations(database: Client) {
       }
     },
     // Validate the cached window in the ticket's ownership read, outside the diagnostics write queue.
+    // It also returns every fact that phoneNotReady needs, so a 409 gives the right next step.
     async streamPhone(userId: number, id: string) {
       const operationId = viewing.get(`${userId}:${id}`)?.operationId;
       const row = (await database.execute({
-        sql: `SELECT state, android_state, codespace_name, android_started_at,
+        sql: `SELECT state, state_detail, android_state, android_error, codespace_name, android_started_at,
+          EXISTS (SELECT 1 FROM phone_keeps WHERE phone_id = phones.id) AS keeping,
+          EXISTS (SELECT 1 FROM phone_setup_attempts WHERE phone_id = phones.id AND failed = 1) AS setup_failed,
           EXISTS (SELECT 1 FROM diagnostic_operations o WHERE o.id = ?
             AND o.run_id = phones.diagnostic_run_id AND o.outcome = 'running') AS active
           FROM phones WHERE user_id = ? AND id = ? AND state != 'deleted'`,
@@ -109,6 +114,8 @@ export function createPhoneObservations(database: Client) {
       })).rows[0];
       if (!row) return undefined;
       return { state: row.state as string, android_state: row.android_state as string,
+        state_detail: row.state_detail as string | null, android_error: row.android_error as string | null,
+        keeping: Number(row.keeping), setup_failed: Number(row.setup_failed),
         codespace_name: row.codespace_name as string | null, android_started_at: row.android_started_at as string | null,
         viewingCheck: { operationId, active: row.active === 1 } };
     },

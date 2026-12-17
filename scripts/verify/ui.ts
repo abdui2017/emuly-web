@@ -462,6 +462,29 @@ await until(async () => check(await button("Compose").getAttribute("aria-disable
       tab.done();
     } finally { await tab.close(); }
   }],
+  ...(["events", "phone_links_state", "display_settings"] as const).map((table): [string, Scenario] =>
+    [`video: the screen stays when the ${table} read fails, on an open page and on a new one`, async ({ world, browser }) => {
+      const open = fakeVideo(), fresh = fakeVideo();
+      const tab = await openVideo(browser, world, open);
+      await world.database.execute(`ALTER TABLE ${table} RENAME TO ${table}_off`);
+      try {
+        // Two tab clicks render the page on the server again while the video plays.
+        for (const [name, panel] of [["Apps", "apps"], ["Activity log", "log"]] as const) {
+          await tab.page.getByRole("tab", { name }).click();
+          await tab.page.locator(`#panel-${panel}`).waitFor({ timeout: 8000 });
+        }
+        await sleep(1000);
+        open.show("green"); await waitColor(tab.page, "green");
+        check(open.sockets.length === 1, `${open.sockets.length} sockets for one view`);
+        if (table === "events") await tab.page.getByText("The activity log did not load.").waitFor({ timeout: 5000 });
+        const second = await openVideo(browser, world, fresh);
+        try { fresh.show("blue"); await waitColor(second.page, "blue"); await second.page.screenshot({ path: shot(`panel-failed-${table}`) }); }
+        finally { await second.close(); }
+      } finally {
+        await world.database.execute(`ALTER TABLE ${table}_off RENAME TO ${table}`);
+        await tab.close();
+      }
+    }]),
   ["video: a tab that comes back shows the newest screen at once, with no keyframe trip and no reconnect", async ({ world, browser }) => {
     // The bug this guards (1 Dec 2026): the phone changed while the tab was hidden, then stood still.
     // The tab came back "streaming" with the old picture for 25 s, because a still phone sends nothing.
