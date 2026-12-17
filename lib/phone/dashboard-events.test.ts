@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createClient } from "../data/async-database.ts";
+import { createClient, type DatabaseQueries } from "../data/async-database.ts";
 import { migrateHosted } from "../data/hosted-migrations.ts";
 import { eventStream, HEARTBEAT } from "../shared/event-stream.ts";
 import { changeKey, dashboardEventReader } from "./dashboard-events.ts";
@@ -159,7 +159,7 @@ const adb = (id: number, action: object, phone = "phone-aaaa", user = 1, at = "2
 });
 const tap = { type: "tap", x: 1, y: 2 };
 
-function phoneReader(database: Awaited<ReturnType<typeof fixture>>, options: { display?: () => Promise<{ width: number; height: number } | null> } = {}) {
+function phoneReader(database: DatabaseQueries, options: { display?: () => Promise<{ width: number; height: number } | null> } = {}) {
   const clock = { now: 0 };
   let displayCalls = 0;
   const read = dashboardEventReader(database, session, {
@@ -173,6 +173,54 @@ function phoneReader(database: Awaited<ReturnType<typeof fixture>>, options: { d
   };
   return { read, next, clock, displayCalls: () => displayCalls };
 }
+
+test("event-only phone ticks reuse snapshots while mixed changes still refresh them", async t => {
+  const database = await fixture(t);
+  await database.execute(createPhone);
+  await database.execute("UPDATE phones SET display_size = '1080x1920'");
+  let calls = 0;
+  const { read, next } = phoneReader({ execute: statement => { calls++; return database.execute(statement); } });
+  const other = phoneReader(database);
+  const first = await next();
+  await other.next();
+
+  calls = 0;
+  await database.execute(adb(1, tap));
+  const event = await next();
+  assert.equal(calls, 3);
+  assert.equal(event.phones, first.phones);
+  assert.equal(event.changeKey, await changeKey(database, session));
+  assert.notEqual(event.changeKey, first.changeKey);
+  assert.equal(event.log.length, 1);
+  assert.deepEqual(event.actions.map(item => item.id), [1]);
+
+  calls = 0;
+  assert.equal(await read(), HEARTBEAT);
+  assert.equal(calls, 1);
+
+  calls = 0;
+  await database.execute(adb(2, tap));
+  await database.execute("UPDATE user_changes SET install_version = install_version + 1 WHERE user_id = 1");
+  const mixed = await next();
+  assert.equal(calls, 5);
+  assert.equal(mixed.phones, first.phones);
+  assert.deepEqual(mixed.actions.map(item => item.id), [2]);
+  assert.deepEqual((await other.next()).actions.map(item => item.id), [1, 2]);
+
+  calls = 0;
+  await database.execute(adb(3, tap));
+  await database.execute("UPDATE phones SET state = 'running'");
+  const full = await next();
+  assert.equal(calls, 7);
+  assert.equal(full.phones[0].state, "running");
+  assert.deepEqual(full.actions.map(item => item.id), [3]);
+
+  calls = 0;
+  await database.execute(adb(4, tap));
+  await database.execute("DELETE FROM sessions");
+  assert.equal(await read(), undefined);
+  assert.equal(calls, 1);
+});
 
 test("the phone stream sends only new actions of its own phone, and only after a version change", async t => {
   const database = await fixture(t);

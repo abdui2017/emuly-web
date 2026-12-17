@@ -13,6 +13,13 @@ function bumpDashboardVersion(owner: string, when = "1") {
     ON CONFLICT(user_id) DO UPDATE SET version = user_changes.version + 1;`;
 }
 
+function bumpEventVersion(owner: string, when = "1") {
+  // Events have no user foreign key. Cascading deletes can also run after the owner is gone.
+  return `INSERT INTO user_changes (user_id, version, event_version)
+    SELECT id, 1, 1 FROM users WHERE id = (${owner}) AND (${when})
+    ON CONFLICT(user_id) DO UPDATE SET version = user_changes.version + 1, event_version = user_changes.event_version + 1;`;
+}
+
 const oldPhoneOwner = "SELECT user_id FROM phones WHERE id = OLD.phone_id";
 const newPhoneOwner = "SELECT user_id FROM phones WHERE id = NEW.phone_id";
 
@@ -629,4 +636,21 @@ export const MIGRATIONS = [
     PRIMARY KEY(user_id, day)
   );
   CREATE INDEX relay_upload_bytes_day ON relay_upload_bytes(day);`,
+  // Keep version compatible with existing streams. Only events advance both counters together.
+  `ALTER TABLE user_changes ADD COLUMN event_version INTEGER NOT NULL DEFAULT 0;
+  DROP TRIGGER dashboard_event_insert;
+  DROP TRIGGER dashboard_event_delete;
+  DROP TRIGGER dashboard_event_update;
+  CREATE TRIGGER dashboard_event_insert AFTER INSERT ON events BEGIN
+    ${bumpEventVersion("NEW.user_id")}
+  END;
+  CREATE TRIGGER dashboard_event_delete AFTER DELETE ON events BEGIN
+    ${bumpEventVersion("OLD.user_id")}
+  END;
+  CREATE TRIGGER dashboard_event_update AFTER UPDATE OF user_id, id ON events
+    WHEN OLD.user_id IS NOT NEW.user_id OR OLD.id IS NOT NEW.id
+  BEGIN
+    ${bumpEventVersion("NEW.user_id")}
+    ${bumpEventVersion("OLD.user_id", "OLD.user_id IS NOT NEW.user_id")}
+  END;`,
 ];
