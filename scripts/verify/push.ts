@@ -425,6 +425,9 @@ const SCENARIOS: [string, string, Scenario][] = [
   ["database", "EXPLAIN QUERY PLAN of the hot reads on libSQL", async ({ database }) => {
     const sessionId = String((await database.execute("SELECT id FROM sessions LIMIT 1")).rows[0]?.id);
     const faults = await hotReadPlanFaults(database, { sessionId, userId: 1, phoneId: RUN.id, codespace: RUN.cs });
+    // On a local file the plan reads leave a read open on this connection. After the server writes, each
+    // write here then fails with SQLITE_BUSY_SNAPSHOT, which no wait can fix. A new connection is clean.
+    if (database.protocol === "file") await database.reconnect();
     check(faults.length === 0, faults.join("\n"));
   }],
 ];
@@ -478,7 +481,9 @@ async function openStream(base: string, path: string, cookie: string): Promise<S
         let end: number;
         while ((end = buffer.indexOf("\n\n")) >= 0) {
           const frame = buffer.slice(0, end); buffer = buffer.slice(end + 2);
-          if (frame.startsWith("data: ")) messages.push(JSON.parse(frame.slice(6)) as Message);
+          // A phone stream sends an "id: <cursor>" line before the data line.
+          const data = frame.split("\n").find(line => line.startsWith("data: "));
+          if (data) messages.push(JSON.parse(data.slice(6)) as Message);
           else if (frame.startsWith(":")) beats.push(Date.now());
           for (const wake of waiters) wake();
         }

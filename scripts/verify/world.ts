@@ -144,6 +144,8 @@ async function startDatabase(name: string, start: Start, step: Step): Promise<{ 
   const file = fileURLToPath(new URL(`.verify/${name}.db`, ROOT));
   for (const suffix of ["", "-wal", "-shm"]) rmSync(file + suffix, { force: true });
   const database = createClient({ url: pathToFileURL(file).href });
+  // As in lib/data/database.ts, so a read does not block a write. The file keeps this mode for the server too.
+  await database.execute("PRAGMA journal_mode=WAL");
   await step("libSQL file and MIGRATIONS", () => migrateHosted(database));
   return { database, kind: "libSQL file (no network hop)", env: { EMULY_DATABASE_URL: "", EMULY_DB: file } };
 }

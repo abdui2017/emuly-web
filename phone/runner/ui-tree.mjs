@@ -10,6 +10,10 @@
 //
 // TODO: reuse the last tree when the screen did not change since the last dump (compare a cheap
 // frame hash first). This saves one `uiautomator dump` (about 1 s) for each tap on an @e ref.
+//
+// TODO: check screens that block capture (FLAG_SECURE, such as banking apps). The video shows them black,
+// but the tree can possibly still give their text, here and in the fast reader (UiReader.java). Not checked
+// yet. If it does, decide if agents can read it. If not, leave those windows out.
 
 export const UI_TRY_DELAYS_MS = [300, 700, 1200];
 // The phone link gives the runner 20 s. Stop retrying before that.

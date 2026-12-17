@@ -610,6 +610,11 @@ async function open(browser: Browser, world: World, path: string,
   if (clock) await page.clock.install();
   const errors: string[] = [];
   let renders = 0, streams = 0;
+  // Video ticket requests with no answer yet, and when the last answer came.
+  let tickets = 0, ticketAt = 0;
+  const ticketDone = (request: Request) => { if (request.url().includes("/stream-ticket")) { tickets--; ticketAt = Date.now(); } };
+  page.on("requestfinished", ticketDone);
+  page.on("requestfailed", ticketDone);
   const navigations: string[] = [];
   page.on("console", message => { if (message.type() === "error") errors.push(`console: ${message.text()}`); });
   page.on("pageerror", error => errors.push(`page: ${error.message}`));
@@ -621,13 +626,17 @@ async function open(browser: Browser, world: World, path: string,
   page.on("request", request => {
     if (request.headers()["rsc"] === "1" || request.url().includes("_rsc=")) renders++;
     if (request.url().includes("/app/events")) streams++;
+    if (request.url().includes("/stream-ticket")) tickets++;
   });
   page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations.push(frame.url()); });
   await page.goto(world.base + path);
   return {
     page, context, runner,
     renders: () => renders, navigations: () => navigations.length, navigated: () => navigations.join(" "),
-    stream: () => until(async () => check(streams > 0, "no /app/events stream"), 10_000).then(() => sleep(1500)).then(() => {}),
+    stream: () => until(async () => check(streams > 0, "no /app/events stream"), 10_000).then(() => sleep(1500))
+      // A refused ticket means "Phone stopped", and the page renders once for it. A slow server sends that
+      // answer late, so wait for it and its render. Else a scenario counts that render as its own.
+      .then(() => until(async () => check(tickets === 0 && Date.now() - ticketAt >= 1500, "the video ticket has no answer"), 15_000)).then(() => {}),
     done({ ignore } = {}) {
       const left = errors.filter(error => !ignore?.test(error) && !VIDEO.test(error));
       check(left.length === 0, left.slice(0, 5).join("\n"));
