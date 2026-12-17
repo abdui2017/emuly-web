@@ -46,7 +46,7 @@ export function createPhoneObservations(database: Client) {
     }
     if (w) {
       // A concurrent request may have replaced the window since the phone lookup.
-      const active = checked && checked.operationId === w.operationId ? checked.active : await store.active(w.operationId);
+      const active = checked && checked.operationId === w.operationId ? checked.active : await store.active(w.operationId, phone.userId, phone.id);
       if (!active) { viewing.delete(key); w = undefined; }
     }
     if (!w) {
@@ -133,23 +133,28 @@ export function createPhoneObservations(database: Client) {
       const at = Date.now() - Number(r.ageMs ?? 0);
       const a = attempt(phone, r.attemptId);
       if (!a || a.reports >= 180) return false;
-      if (!await store.sameRun(a.operationId)) return false;
-      if (!["first_decoded", "first_painted", "presence", "reconnect", "screenshot_fallback", "direct_path"].includes(String(r.code))) return false;
+      if (typeof r.code !== "string" || typeof r.reason !== "string" || !["first_decoded", "first_painted", "presence", "reconnect", "screenshot_fallback", "direct_path"].includes(r.code)) return false;
       if (!Number.isSafeInteger(r.durationMs) || Number(r.durationMs) < 0 || Number(r.durationMs) > 1800000
-        || typeof r.visible !== "boolean" || !["none", "socket_closed", "decoder_failed", "queue_full", "hidden", "stale", "phone_stopped", "timeout", "connection_failed"].includes(String(r.reason))) return false;
+        || typeof r.visible !== "boolean" || !["none", "socket_closed", "decoder_failed", "queue_full", "hidden", "stale", "phone_stopped", "timeout", "connection_failed"].includes(r.reason)) return false;
       // The two direct reasons belong only to direct_path, and direct_path takes no other failure reason.
       const directReason = r.reason === "timeout" || r.reason === "connection_failed";
       if (directReason !== (r.code === "direct_path" && r.reason !== "none")) return false;
-      if (["first_decoded", "first_painted", "screenshot_fallback", "direct_path"].includes(String(r.code))) {
-        if (a.milestones.has(String(r.code))) return true;
-        a.milestones.add(String(r.code));
-      } else if (Math.abs(at - a.lastPresence) < 10000) return false;
-      else a.lastPresence = at;
-      a.reports++;
+      const code = r.code;
+      const milestone = ["first_decoded", "first_painted", "screenshot_fallback", "direct_path"].includes(code);
       const ts = new Date(at).toISOString();
-      return store.write(a.operationId, { stepId: newDiagnosticId(), producer: "browser", producerRunId: a.runId, sequence: ++a.sequence,
-        attempt: 1, startedAt: ts, finishedAt: ts, durationMs: r.durationMs, code: r.code, visible: r.visible,
-        outcome: r.code === "direct_path" && r.reason !== "none" ? "failed" : "succeeded", errorCode: r.reason, quality: "observed_interval", ...(r.code === "presence" ? { presenceLeaseMs: PRESENCE_LEASE_MS } : {}) });
+      return store.writeBrowser([a.operationId, phone.userId, phone.id, () => {
+        if (a.expires <= Date.now() || a.reports >= 180) return false;
+        if (milestone && a.milestones.has(code)) return "duplicate";
+        if (!milestone && Math.abs(at - a.lastPresence) < 10000) return false;
+        return { stepId: newDiagnosticId(), producer: "browser", producerRunId: a.runId, sequence: a.sequence + 1,
+          attempt: 1, startedAt: ts, finishedAt: ts, durationMs: r.durationMs, code, visible: r.visible,
+          outcome: code === "direct_path" && r.reason !== "none" ? "failed" : "succeeded", errorCode: r.reason, quality: "observed_interval", ...(code === "presence" ? { presenceLeaseMs: PRESENCE_LEASE_MS } : {}) };
+      }], () => {
+        if (milestone) a.milestones.add(code);
+        else a.lastPresence = at;
+        a.reports++;
+        a.sequence++;
+      });
     },
   };
 }

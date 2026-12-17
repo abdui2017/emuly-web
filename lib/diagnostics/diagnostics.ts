@@ -84,6 +84,12 @@ function diagnosticQueries(database: DatabaseQueries, starts: Map<string, number
       AND kind IN ('create','resume','boot_retry') AND outcome = 'running' ORDER BY rowid DESC LIMIT 1`, args: [phone.runId] })).rows[0] : undefined;
     return row ? String(row.id) : (await operation(ownerId, phoneId, "resume"));
   }
+  async function browserRun(operationId: string | undefined, ownerId: number, phoneId: string) {
+    if (!operationId || !allowed()) return undefined;
+    return (await database.execute({ sql: `SELECT o.release, o.outcome FROM diagnostic_operations o JOIN phones p ON p.diagnostic_run_id = o.run_id
+      WHERE o.id = ? AND p.id = ? AND p.user_id = ?
+        AND o.outcome IN ('running','succeeded') AND p.state = 'running'`, args: [operationId, phoneId, ownerId] })).rows[0];
+  }
   async function write(operationId: string | undefined, input: unknown): Promise<boolean> {
     if (!operationId || !allowed()) return false;
     const record = validateStep(input);
@@ -95,6 +101,9 @@ function diagnosticQueries(database: DatabaseQueries, starts: Map<string, number
           SELECT 1 FROM diagnostic_steps WHERE operation_id = o.id AND step_id = ? AND outcome = 'running')))
       AND p.state != 'deleted'`, args: [operationId, remote ? 1 : 0, record.outcome !== "running" ? 1 : 0, record.stepId] })).rows[0];
     if (!row) return false;
+    return persistStep(operationId, record, String(row.release));
+  }
+  async function persistStep(operationId: string, record: Step, version: string) {
     const prior = (await database.execute({ sql: "SELECT outcome, record FROM diagnostic_steps WHERE operation_id = ? AND step_id = ?", args: [operationId, record.stepId] })).rows[0];
     if (prior) {
       const old = validateStep(JSON.parse(String(prior.record)));
@@ -109,7 +118,7 @@ function diagnosticQueries(database: DatabaseQueries, starts: Map<string, number
     await database.execute({ sql: `INSERT INTO diagnostic_steps VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(operation_id, step_id) DO UPDATE SET outcome = excluded.outcome, observed_at = excluded.observed_at, record = excluded.record
       WHERE diagnostic_steps.outcome = 'running'`, args: [operationId, record.stepId, record.producer, record.producerRunId, record.sequence, record.code, record.attempt, record.outcome, new Date().toISOString(), JSON.stringify(record)] });
-    if (record.outcome !== "running") await aggregate(record, String(row.release));
+    if (record.outcome !== "running") await aggregate(record, version);
     return true;
   }
   async function aggregate(r: Step, version: string) {
@@ -218,15 +227,24 @@ function diagnosticQueries(database: DatabaseQueries, starts: Map<string, number
     await database.execute({ sql: "DELETE FROM diagnostic_states WHERE rowid IN (SELECT rowid FROM diagnostic_states WHERE day < ? LIMIT 500)", args: [apiCutoff] });
   }
   const store = { operation, current, write, finish, cancel, reconcile, prune,
-    async sameRun(operationId: string | undefined) {
-      if (!operationId || !allowed()) return false;
-      return await (!!(await database.execute({ sql: `SELECT 1 FROM diagnostic_operations o JOIN phones p ON p.diagnostic_run_id = o.run_id
-        WHERE o.id = ? AND o.outcome IN ('running','succeeded') AND p.state = 'running'`, args: [operationId] })).rows[0]) ?? false;
+    async sameRun(operationId: string | undefined, ownerId: number, phoneId: string) {
+      return !!await browserRun(operationId, ownerId, phoneId);
     },
-    async active(operationId: string | undefined) {
+    async writeBrowser(operationId: string, ownerId: number, phoneId: string, prepare: () => "duplicate" | false | object) {
+      const run = await browserRun(operationId, ownerId, phoneId);
+      if (!run) return false;
+      // Check replay state in queue order, including duplicates from a completed viewing session.
+      const input = prepare();
+      if (input === "duplicate" || !input) return input;
+      const record = validateStep(input);
+      if (!record || record.producer !== "browser" || run.outcome !== "running") return false;
+      return persistStep(operationId, record, String(run.release));
+    },
+    async active(operationId: string | undefined, ownerId: number, phoneId: string) {
       if (!operationId || !allowed()) return false;
-      return await (!!(await database.execute({ sql: `SELECT 1 FROM diagnostic_operations o JOIN phones p ON p.diagnostic_run_id = o.run_id
-        WHERE o.id = ? AND o.outcome = 'running' AND p.state != 'deleted'`, args: [operationId] })).rows[0]) ?? false;
+      return !!(await database.execute({ sql: `SELECT 1 FROM diagnostic_operations o JOIN phones p ON p.diagnostic_run_id = o.run_id
+        WHERE o.id = ? AND p.id = ? AND p.user_id = ?
+          AND o.outcome = 'running' AND p.state != 'deleted'`, args: [operationId, phoneId, ownerId] })).rows[0];
     },
     async providerAvailable(ownerId: number, phoneId: string) {
       if (!allowed()) return;
@@ -291,8 +309,8 @@ export function createDiagnostics(database: Client) {
   const flushed = healthFlushes.get(database) ?? Object.fromEntries(Object.keys(diagnosticHealth).map(k => [k, 0])) as typeof diagnosticHealth;
   healthFlushes.set(database, flushed);
   type Queries = ReturnType<typeof diagnosticQueries>;
-  function run<K extends keyof Queries>(method: K, args: Parameters<Queries[K]>): Promise<Awaited<ReturnType<Queries[K]>>> {
-    const fallback = (["write", "mark", "active", "sameRun"].includes(method) ? false : method === "cursor" ? 0 : undefined) as Awaited<ReturnType<Queries[K]>>;
+  function run<K extends keyof Queries>(method: K, args: Parameters<Queries[K]>, onStored?: () => void): Promise<Awaited<ReturnType<Queries[K]>>> {
+    const fallback = (["write", "writeBrowser", "mark", "active", "sameRun"].includes(method) ? false : method === "cursor" ? 0 : undefined) as Awaited<ReturnType<Queries[K]>>;
     if (process.env.EMULY_DIAGNOSTICS !== "1") return Promise.resolve(fallback);
     const task = (pending.get(database) ?? Promise.resolve()).then(async () => {
       const previousFlush = { ...flushed };
@@ -302,7 +320,12 @@ export function createDiagnostics(database: Client) {
         return await call(...args);
       });
       try {
-        try { return await attempt(); } catch (error) {
+        try {
+          const result = await attempt();
+          // Advance browser replay state only after commit, before the next queued record.
+          if (result === true) onStored?.();
+          return result;
+        } catch (error) {
           // finish and cancel only change rows that are still 'running', so a second try is safe.
           // A lost finish leaves the operation open, and a later stop would mark it cancelled.
           if (!["finish", "cancel"].includes(method) || !["busy", "timeout"].includes(writeFailureClass(error))) throw error;
@@ -340,6 +363,9 @@ export function createDiagnostics(database: Client) {
     cancel: (...args: Parameters<Queries["cancel"]>) => run("cancel", args),
     reconcile: (...args: Parameters<Queries["reconcile"]>) => run("reconcile", args),
     prune: (...args: Parameters<Queries["prune"]>) => run("prune", args),
+    async writeBrowser(args: Parameters<Queries["writeBrowser"]>, onStored: () => void) {
+      return !!await run("writeBrowser", args, onStored);
+    },
     sameRun: (...args: Parameters<Queries["sameRun"]>) => run("sameRun", args),
     active: (...args: Parameters<Queries["active"]>) => run("active", args),
     providerAvailable: (...args: Parameters<Queries["providerAvailable"]>) => run("providerAvailable", args),

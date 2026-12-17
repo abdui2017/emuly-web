@@ -113,6 +113,32 @@ test("measurement executes work once, survives unavailable telemetry storage, an
   } finally { f.close(); }
 });
 
+test("viewer checks require the owned phone and current run, including after a restart or deletion", async () => {
+  const f = await fixture();
+  try {
+    const id = "phone-aaaa";
+    const op = await f.store.operation(1, id, "viewing_session", true);
+    for (const check of [f.store.sameRun, f.store.active]) {
+      assert.equal(await check(op, 1, id), true);
+      assert.equal(await check(op, 2, id), false, "wrong owner");
+      assert.equal(await check(op, 1, "phone-bbbb"), false, "wrong phone");
+    }
+    await f.store.finish(op, "succeeded");
+    assert.equal(await f.store.sameRun(op, 1, id), true, "late timing report for the same run");
+    assert.equal(await f.store.active(op, 1, id), false, "finished windows cannot be reused");
+    const previous = await f.store.operation(1, id, "viewing_session", true);
+    await f.store.operation(1, id, "resume", true);
+    const current = await f.store.operation(1, id, "viewing_session", true);
+    for (const check of [f.store.sameRun, f.store.active]) {
+      assert.equal(await check(previous, 1, id), false, "previous run");
+      assert.equal(await check(current, 1, id), true);
+    }
+    await f.database.execute({ sql: "UPDATE phones SET state = 'deleted' WHERE id = ?", args: [id] });
+    assert.equal(await f.store.sameRun(current, 1, id), false);
+    assert.equal(await f.store.active(current, 1, id), false);
+  } finally { f.close(); }
+});
+
 test("browser ingestion binds milestones to an owned server attempt and exposes no diagnostic read method", async () => {
   const f = await fixture();
   try {
@@ -156,7 +182,7 @@ test("a batch of browser reports is stored in one request, each step at the time
     const post = (records: unknown[]) => api(new Request("https://app.invalid/app/phones/phone-aaaa/timing", {
       method: "POST", headers: { origin: "https://app.invalid", "Content-Type": "application/json" }, body: JSON.stringify({ records }) }), "phone-aaaa");
     // Two presences 50 s apart in one batch are both kept: the 10 s presence limit uses the time each one happened.
-    assert.equal((await post([record({ ageMs: 55_000 }), record({ code: "first_painted", ageMs: 54_000 }), record({ ageMs: 5_000 })])).status, 204);
+    assert.equal((await post([record({ ageMs: 55_000 }), record({ durationMs: -1 }), record({ code: "first_painted", ageMs: 54_000 }), record({ ageMs: 5_000 })])).status, 204);
     const rows = (await f.database.execute({ sql: "SELECT code, json_extract(record, '$.startedAt') AS at FROM diagnostic_steps WHERE producer = 'browser' ORDER BY sequence", args: [] })).rows;
     assert.deepEqual(rows.map(row => row.code), ["presence", "first_painted", "presence"]);
     const age = Date.now() - Date.parse(String(rows[0]!.at));
@@ -223,6 +249,59 @@ function slowDiagnostics(database: ReturnType<typeof createClient>, blocked = ()
   } });
   return { slow, open };
 }
+
+test("a failed browser write can retry and a finished window only acknowledges existing milestones", async () => {
+  const f = await fixture();
+  try {
+    const observations = createPhoneObservations(f.database);
+    const phone = { userId: 1, id: "phone-aaaa" };
+    const attemptId = (await observations.issue(phone))!;
+    await f.store.settled();
+    const body = { attemptId, code: "first_painted", durationMs: 10, visible: true, reason: "none" };
+    await f.database.execute("CREATE TRIGGER fail_step BEFORE INSERT ON diagnostic_steps BEGIN SELECT RAISE(ABORT, 'test'); END");
+    assert.equal(await observations.ingest(phone, body), false);
+    await f.database.execute("DROP TRIGGER fail_step");
+    assert.equal(await observations.ingest(phone, body), true);
+    await f.store.finish(attemptId.split(".")[1], "succeeded");
+    assert.equal(await observations.ingest(phone, body), true);
+    const late = { ...body, code: "first_decoded" };
+    assert.equal(await observations.ingest(phone, late), false);
+    assert.equal(await observations.ingest(phone, late), false);
+    const rows = (await f.database.execute("SELECT sequence FROM diagnostic_steps WHERE producer = 'browser'")).rows;
+    assert.deepEqual(rows.map(row => row.sequence), [1]);
+  } finally { f.close(); }
+});
+
+test("browser steps validate in one transaction and reject a restart while queued", async () => {
+  const f = await fixture();
+  let transactions = 0;
+  let blocked = false;
+  const { slow, open } = slowDiagnostics(f.database, () => { transactions++; return blocked; });
+  const queue = createDiagnostics(slow);
+  try {
+    const observations = createPhoneObservations(slow);
+    const phone = { userId: 1, id: "phone-aaaa" };
+    const attemptId = await observations.issue(phone);
+    await queue.settled();
+    transactions = 0;
+    const body = { attemptId, code: "first_painted", durationMs: 10, visible: true, reason: "none" };
+    assert.equal(await observations.ingest(phone, { ...body, durationMs: -1 }), false);
+    assert.equal(transactions, 0);
+    assert.equal(await observations.ingest(phone, body), true);
+    assert.equal(transactions, 1);
+    const decoded = { ...body, code: "first_decoded" };
+    assert.deepEqual(await Promise.all([observations.ingest(phone, decoded), observations.ingest(phone, decoded)]), [true, true]);
+    blocked = true;
+    const pending = observations.ingest(phone, { ...body, code: "presence" });
+    await f.store.operation(1, phone.id, "resume", true);
+    await f.store.settled();
+    open();
+    assert.equal(await pending, false);
+    assert.equal(await observations.ingest(phone, body), false, "even a duplicate must match the current run");
+    const rows = (await f.database.execute("SELECT code FROM diagnostic_steps WHERE producer = 'browser' ORDER BY sequence")).rows;
+    assert.deepEqual(rows.map(row => row.code), ["first_painted", "first_decoded"]);
+  } finally { open(); await queue.settled(); f.close(); }
+});
 
 test("a slow diagnostics database never slows the user or agent request", async () => {
   const f = await fixture();
