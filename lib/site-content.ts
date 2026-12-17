@@ -181,11 +181,13 @@ Emuly gives you and your AI agents a free Android emulator in the cloud. Each ph
 Sign-in for agents is the device sign-in (RFC 8628). The user approves each agent; no password or GitHub token reaches the agent.
 
 1. \`POST ${b}/v1/agent/device\` returns \`device_code\`, \`user_code\`, \`verification_uri_complete\` and \`interval\`.
-2. The user opens \`verification_uri_complete\` (${b}/link?code=...) and approves. That page lists what the key can and cannot do.
+2. Send the user the full \`verification_uri_complete\` link (${b}/link?code=...), not just the code. The user opens it and approves. That page lists what the key can and cannot do.
 3. \`POST ${b}/v1/agent/device/token\` with \`{"device_code": "..."}\`, every \`interval\` seconds, returns \`key\` once the user approves.
 4. Each API call sends the key as \`Authorization: Bearer <key>\`. A key lasts 90 days. A 401 means the key is missing or no longer valid: sign in again.
 
-Agents that can only use a browser get a code at ${b}/device/start, and the user approves it at ${b}/link.
+A key can delete a phone that failed to start (its create failed, so it has no codespace) without approval. Deleting any other phone needs the user's approval through \`POST ${b}/v1/phones/<id>/delete-requests\`, unless the user turned on **Let agents delete phones without asking** in Settings › Agents.
+
+Agents that can only use a browser get a code at ${b}/device/start, and the user approves it at ${b}/link. On the phone page, that browser gets a button for each element on the phone screen. A click on the button taps the element.
 
 ## Docs
 

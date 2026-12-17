@@ -74,13 +74,15 @@ export default function PhonePage(props: Props) {
 
 async function StoredPhone({ phone, user, search }: {
   phone: Phone;
-  user: { id: number; login: string; initials: string; avatarUrl: string | null };
+  user: { id: number; login: string; initials: string; avatarUrl: string | null; authKind: "session" | "agent" };
   search: Promise<{ tab?: string }>;
 }) {
   const screenReady = !phone.keeping && phone.state === "running" && phone.android_state === "ready";
   const linksPush = linksPushOn(phone.runner_version, runnerEventsUrl(process.env.EMULY_BASE_URL));
   const { tab: rawTab } = await search;
   const tab = (rawTab && tabSet.has(rawTab) ? rawTab : "log") as Tab;
+  // Only a browser signed in as an agent gets the screen elements. People and their screen readers do not.
+  const elements = user.authKind === "agent";
   // Low storage (docs/phone-image-versioning.md). "none" unless EMULY_STORAGE_NOTICE=on and the runner
   // reported fresh, low values. Only for a running phone: a stopped phone's disk cannot change.
   const storageNow = phone.state === "running" ? visibleStorageState(phone, Date.now()) : { kind: "none" as const };
@@ -118,7 +120,7 @@ async function StoredPhone({ phone, user, search }: {
       </Suspense>
       <section className={`${s.stage} ${s.disconnected} ${screenReady ? s.liveStage : ""}`} aria-label="Phone screen">
         {savedQuality?.then(quality =>
-          <PhoneScreen key={phone.id} id={phone.id} resting={false} aspect={screenAspect(phone.device_preset)} live quality={quality} />)}
+          <PhoneScreen key={phone.id} id={phone.id} resting={false} aspect={screenAspect(phone.device_preset)} live quality={quality} elements={elements} />)}
         {!screenReady && <div className={s.sleepPhone} data-kind={status.kind} data-step={phone.keeping ? "keeping" : phone.state === "running" ? `android-${phone.android_state}` : phone.state} aria-hidden><i />{status.kind === "stopped" && <><span>z</span><span>z</span></>}</div>}
                 {!screenReady && <h2>{status.title}</h2>}
         {(androidBooting || inProgress) && history.then(events => {

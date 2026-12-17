@@ -239,6 +239,28 @@ test("viewers use separate pointer IDs, and a leaving viewer releases only its o
   hub.closeAll();
 });
 
+test("a touch that ends after a rotation is cancelled with the new picture size", async () => {
+  // Real SPS/PPS from x264, 1080x2400. The touches below start on a picture of another size.
+  const config = Buffer.concat([Buffer.from([CONFIG]), Buffer.alloc(16), Buffer.from("00000001"
+    + "67640032acb20088025bcbe022000003000200000300781e306490" + "00000001" + "68ebc3cb22c0", "hex")]);
+  const { hub, sessions } = setup();
+  const socket = new FakeSocket();
+  hub.attach(socket, "auto"); await flush();
+  const session = sessions[0]!;
+  const touches = () => session.writes.splice(0).filter(bytes => bytes[0] === 2)
+    .map(bytes => ({ actions: bytes.length === 64 ? [bytes[1], bytes[33]] : [bytes[1]], width: bytes.readUInt16BE(18), height: bytes.readUInt16BE(20) }));
+  const touch = { type: "touch", pointer: 0, x: 2000, y: 1, width: 2400, height: 1080 };
+  const cancelled = { actions: [3, 1], width: 1080, height: 2400 };
+  socket.input({ ...touch, action: "down" });
+  session.emit("packet", config); touches();
+  socket.input({ ...touch, action: "up" });
+  assert.deepEqual(touches(), [cancelled], "an up with the old size");
+  socket.input({ ...touch, action: "down" }); touches();
+  socket.close();
+  assert.deepEqual(touches(), [cancelled], "a viewer that leaves");
+  hub.closeAll();
+});
+
 test("a clipboard reply goes only to the viewer that asked", async () => {
   const { hub, sessions } = setup();
   const a = new FakeSocket(), b = new FakeSocket();
@@ -314,5 +336,23 @@ test("a read-only viewer gets video and may ack and ask for a keyframe, but any 
   hub.attach(controller, "bot"); await flush();
   controller.input({ type: "touch", action: "down", pointer: 0, x: 1, y: 1, width: 10, height: 10 });
   assert.equal(session.writes.at(-1)?.[0], 2, "the same touch from a normal viewer reaches the phone");
+  hub.closeAll();
+});
+
+test("lastChangeAt skips the repeats of a still screen, and sees a new picture", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  const { hub, sessions } = setup();
+  assert.equal(hub.lastChangeAt(), undefined);
+  hub.attach(new FakeSocket(), "auto"); await flush();
+  const frame = (bytes: number, wait: number) => { t.mock.timers.tick(wait); sessions[0]!.emit("packet", Buffer.alloc(bytes)); };
+  frame(1037, 500);
+  const changed = Date.now();
+  assert.equal(hub.lastChangeAt(), changed);
+  frame(781, 100); frame(774, 100);
+  const last = Date.now();
+  for (const bytes of [774, 775, 773, 774]) frame(bytes, 100);
+  assert.equal(hub.lastChangeAt(), last);
+  frame(900, 4000);
+  assert.equal(hub.lastChangeAt(), Date.now());
   hub.closeAll();
 });
