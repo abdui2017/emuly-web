@@ -494,9 +494,36 @@ test("ui passes all=1, keeps the runner's hint, and asks an old runner to update
   reply = Response.json({ error: "uiautomator found no window. Wait 1 s and retry.", errorCode: "ui_unavailable" }, { status: 503 });
   const busy = await api.ui(get(path), stored.id);
   assert.equal(busy.status, 503);
-  assert.deepEqual(await busy.json(), { error: "ui_unavailable", message: "uiautomator found no window. Wait 1 s and retry." });
+  const transient = await busy.json();
+  assert.match(transient.message, /no window/);
+  assert.equal(transient.retry_after, 1);
+  assert.equal(transient.max_retries, 1);
+  reply = Response.json({ errorCode: "ui_unavailable", reason: "busy", owner: "agent-device",
+    timings: { runner_ms: 90, queue_ms: 20, unwanted: "ignore" } }, { status: 503 });
+  const conflict = await (await api.ui(get(path), stored.id)).json();
+  assert.equal(conflict.max_retries, 0);
+  assert.equal(conflict.retry_after, undefined);
+  assert.match(conflict.message, /agent-device close/);
+  assert.equal(conflict.fix.path, `/v1/phones/${stored.id}/screenshot`);
+  assert.equal(conflict.timings.extraction_ms, 70);
+  assert.equal(conflict.timings.unwanted, undefined);
   reply = Response.json({ error: "not found" }, { status: 404 });
   assert.equal((await (await api.ui(get(path), stored.id)).json()).error, "runner_update_required");
+});
+
+test("UI transport failures report the stage, elapsed time and safe next action", async () => {
+  const { api } = fixture({ user: async () => ({ id: 7, authKind: "agent" }),
+    ui: async (_userId, _id, _all, _name, read) => {
+      read!.connecting = Date.now();
+      throw new RunnerTimeoutError("connection timed out");
+    } });
+  const response = await api.ui(get(`/v1/phones/${stored.id}/ui`), stored.id);
+  assert.equal(response.status, 504);
+  const body = await response.json();
+  assert.equal(body.stage, "connection");
+  assert.ok(body.timings.total_ms >= body.timings.connection_ms);
+  assert.equal(body.max_retries, 1);
+  assert.match(body.next_action, /Discard previous tap targets/);
 });
 
 test("a screenshot that times out says timeout and when to retry", async () => {

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createUiReader, keyboardArea, parseUi } from "../../phone/runner/ui-tree.mjs";
+import { createUiReader, keyboardArea, parseUi, runUiRead, uiAdb } from "../../phone/runner/ui-tree.mjs";
 
 const XML = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0">
 <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.example" content-desc="" clickable="false" enabled="true" bounds="[0,0][1080,2400]">
@@ -37,6 +37,52 @@ test("the reader retries null root node, then fails with a hint", async () => {
   await assert.rejects(failing.read(), (error: Error & { status: number; code: string }) =>
     error.status === 503 && error.code === "ui_unavailable" && /after 4 tries: uiautomator found no window \(null root node\)/.test(error.message) && /screenshot/.test(error.message)
     && (error as Error & { reason?: string }).reason === "null_root");
+});
+
+test("a slow second dump gets only the remaining budget", async () => {
+  let now = 1;
+  const limits: number[] = [];
+  const reader = createUiReader({ now: () => now, sleep: async (ms: number) => { now += ms; },
+    adb: async (args: string[], options: { timeout: number }) => {
+      if (args[0] === "shell") return "";
+      limits.push(options.timeout);
+      now += options.timeout;
+      throw Object.assign(new Error("timeout"), { killed: true });
+    } });
+  await assert.rejects(reader.read(), { reason: "timeout" });
+  assert.deepEqual(limits, [8000, 5700]);
+});
+
+test("the runner timeout cancels adb and returns timing details", async () => {
+  let aborted = false;
+  const adb = uiAdb((_args: string[], options: { signal: AbortSignal; timeout: number }) => new Promise<void>(resolve => {
+    assert.ok(options.timeout <= 100);
+    const timer = setTimeout(resolve, 1500);
+    options.signal.addEventListener("abort", () => { aborted = true; clearTimeout(timer); resolve(); });
+  }));
+  await assert.rejects(runUiRead(() => adb(["shell"], { timeout: 8000 }), new AbortController().signal, 100),
+    (error: { reason: string; timings: { runner_ms: number; queue_ms: number } }) =>
+      error.reason === "timeout" && error.timings.runner_ms < 1500 && error.timings.queue_ms === 0);
+  assert.equal(aborted, true);
+});
+
+test("a cancelled queued read never starts a dump", async () => {
+  let release!: (xml: string) => void, calls = 0;
+  const pending = new Promise<string>(resolve => { release = resolve; });
+  const reader = createUiReader({ adb: async (args: string[]) => {
+    if (args[0] === "shell") return "";
+    calls++;
+    return pending;
+  } });
+  const first = reader.read();
+  const client = new AbortController();
+  const queued = runUiRead(() => reader.read(), client.signal);
+  client.abort();
+  await assert.rejects(queued, { reason: "timeout" });
+  release(XML);
+  await first;
+  await reader.read();
+  assert.equal(calls, 2);
 });
 
 test("a failed dump names its reason, and an /adb uiautomator call at the same time wins", async () => {

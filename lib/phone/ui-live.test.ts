@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { runUiRead } from "../../phone/runner/ui-tree.mjs";
 import { createLiveUi, usesUiAutomation } from "../../phone/runner/ui-live.mjs";
 
 const node = (text: string, extra = "") => `<node index="0" ${extra} text="${text}" class="android.widget.TextView" package="a" visible-to-user="true" enabled="true" bounds="[0,0][100,100]" />`;
@@ -7,9 +8,9 @@ const screen = (text: string) => `<hierarchy rotation="0">${text && node(text)}<
 
 /** A phone with a clock that moves only in sleep(). `at(ms)` is the screen at that time. */
 function phone(at: (ms: number) => string, more: { inputAt?: () => number } = {}) {
-  const state = { now: 1, services: "null", opened: 0, closed: 0, dumps: 0, dumpOptions: undefined as unknown, failOpen: false, reads: 0, busyUntil: 0, videoAt: undefined as number | undefined, session: undefined as undefined | { closed: boolean; read: () => Promise<{ width: number; height: number; xml: string }> } };
+  const state = { now: 1, helper: false, services: "null", opened: 0, closed: 0, dumps: 0, dumpOptions: undefined as unknown, failOpen: false, reads: 0, busyUntil: 0, videoAt: undefined as number | undefined, session: undefined as undefined | { closed: boolean; read: () => Promise<{ width: number; height: number; xml: string }> } };
   const live = createLiveUi({ ...more, now: () => state.now, sleep: async (ms: number) => { state.now += ms; },
-    adb: async () => `${state.services}\n`, videoAt: () => state.videoAt,
+    adb: async (args: string[]) => args[1]?.startsWith("pidof") ? (state.helper ? "123" : "") : `${state.services}\n`, videoAt: () => state.videoAt,
     dump: async (options?: unknown) => { state.dumps++; state.dumpOptions = options; return { package: "a", rotation: 0, count: 0, nodes: [], width: 100, height: 200 }; },
     open: async () => {
       if (state.failOpen) throw new Error("no helper");
@@ -54,9 +55,15 @@ test("the reader makes room for TalkBack, other UiAutomation tools and agent-dev
   assert.equal(state.session!.closed, true);
   state.services = "";
   await live.read();
-  await live.pause();
+  const release = await live.pause();
   await assert.rejects(live.read(), { status: 503, reason: "busy" });
+  release();
+  state.helper = true;
   state.now += 20_000;
+  for (const read of [live.read, live.snapshot]) {
+    await assert.rejects(read(), { reason: "busy", owner: "agent-device" });
+  }
+  state.helper = false;
   await live.read();
   state.session!.closed = true; // Another tool took the connection.
   await assert.rejects(live.read(), { status: 503, reason: "busy" });
@@ -247,8 +254,29 @@ test("snapshot: a screen that never stops still gives a tree", async () => {
   await live.close();
 });
 
-test("snapshot: the slow dump answers when the reader fails, or when TalkBack or another tool needs UiAutomation", async () => {
-  const cases: [string, (state: ReturnType<typeof phone>["state"]) => void][] = [["reader", s => { s.failOpen = true; }], ["busy", s => { s.busyUntil = Infinity; }],
+test("overlapping agent-device commands interrupt pending reads and yield only after both finish", async () => {
+  const { live } = phone(() => "a");
+  const reading = runUiRead(() => new Promise(() => {}), live.interrupt);
+  const first = await live.pause();
+  await assert.rejects(reading, { reason: "busy" });
+  const second = await live.pause();
+  first();
+  await assert.rejects(live.snapshot(), { reason: "busy" });
+  second();
+  assert.ok((await live.snapshot()).count);
+  await live.close();
+});
+
+test("snapshot does not compete with a busy reader by starting another dump", async () => {
+  const { live, state } = phone(() => "a");
+  state.busyUntil = Infinity;
+  await assert.rejects(live.snapshot(), { reason: "busy" });
+  assert.equal(state.dumps, 0);
+  await live.close();
+});
+
+test("snapshot: the slow dump answers when the reader fails, or when TalkBack needs UiAutomation", async () => {
+  const cases: [string, (state: ReturnType<typeof phone>["state"]) => void][] = [["reader", s => { s.failOpen = true; }],
     ["TalkBack", s => { s.services = "com.google.android.marvin.talkback/.TalkBackService"; }]];
   for (const [name, set] of cases) {
     const { live, state } = phone(() => "a");

@@ -1,3 +1,4 @@
+import { uiAdvice, uiRead, uiTimings, waitUi, type UiRead } from "./ui-read.ts";
 import { parsePhoneError } from "./phone-response.ts";
 import "server-only";
 import { bootNoteView } from "./boot-finish.ts";
@@ -211,7 +212,7 @@ export function createPhoneAgentApi({ user, phones, phone, service, adb, uploadT
   /** A PNG screenshot from the runner. scale (0.1 to 1) makes it smaller. Optional like recording. */
   screenshot?: (userId: number, id: string, scale?: number, codespaceName?: string) => Promise<Response>;
   /** The UI tree as JSON from the runner (phone/runner/ui-tree.mjs). all: every node. Optional like recording. */
-  ui?: (userId: number, id: string, all: boolean, codespaceName?: string) => Promise<Response>;
+  ui?: (userId: number, id: string, all: boolean, codespaceName?: string, read?: UiRead) => Promise<Response>;
   /** One TalkBack step on the runner (phone/runner/talkback.mjs). Optional like recording. */
   talkback?: (userId: number, id: string, body: Record<string, unknown>, codespaceName?: string) => Promise<Response>;
   baseUrl: () => string;
@@ -476,15 +477,14 @@ export function createPhoneAgentApi({ user, phones, phone, service, adb, uploadT
       const raw = new URL(request.url).searchParams.get("all");
       if (raw !== null && raw !== "0" && raw !== "1") return json({ error: "invalid_input", message: "all must be 0 or 1.", field: "all", allowed: ["0", "1"] }, 400);
       const all = raw === "1";
+      const read = uiRead(request.signal);
       try {
-        const stored = await phone(identity.id, id);
+        const stored = await waitUi(read, Promise.resolve(phone(identity.id, id)));
         if (!stored) return json({ error: "not_found", message: "Phone not found." }, 404);
         if (stored.state !== "running" || stored.android_state !== "ready") {
           return notReady(id, stored);
         }
-        // TODO: Reduce screen-read timeouts and missing controls in phone/runner/ui-tree.mjs.
-        // Test scrolling, animations, WebViews and screens with TalkBack enabled.
-        const response = await ui(identity.id, id, all, stored.codespace_name);
+        const response = await waitUi(read, ui(identity.id, id, all, stored.codespace_name, read));
         let value: Record<string, unknown> = {};
         try { value = await response.json() as Record<string, unknown>; } catch {}
         // A runner without /ui answers its generic 404 with no errorCode.
@@ -497,11 +497,30 @@ export function createPhoneAgentApi({ user, phones, phone, service, adb, uploadT
           const message = failure?.message ?? "The UI tree could not be read. Retry, or use GET /screenshot.";
           // Why the dump failed (phone/runner/ui-tree.mjs uiFailureReason), for the agent and the diagnostics.
           const reason = typeof value.reason === "string" && /^[a-z_]{1,20}$/.test(value.reason) ? value.reason : undefined;
-          return json({ error: code, message, ...(reason ? { reason } : {}) }, response.status === 503 ? 503 : 502);
+          const advice = uiAdvice(id, reason ?? "unknown", value.owner);
+          const cause = advice.owner ? "agent-device holds Android UI automation."
+            : reason === "busy" ? "Android UI automation is busy."
+            : reason === "adb_dump" ? "An adb dump was running at the same time."
+            : reason === "timeout" ? "Android did not return a UI tree in time." : message;
+          return json({ error: code, message: `${cause} ${advice.next_action}`, reason, ...advice, timings: uiTimings(read, value.timings) },
+            response.status === 503 ? 503 : 502, "retry_after" in advice ? { "Retry-After": "1" } : undefined);
         }
-        await act(identity, id, "Read the UI tree", `GET ui${all ? "?all=1" : ""}`, request);
-        return json(value);
-      } catch (error) { return fail(identity, error, "The UI tree could not be read. Retry, or use GET /screenshot."); }
+        await waitUi(read, act(identity, id, "Read the UI tree", `GET ui${all ? "?all=1" : ""}`, request));
+        return json({ ...value, timings: uiTimings(read, value.timings) });
+      } catch (error) {
+        const timeout = read.signal.aborted || error instanceof RunnerTimeoutError;
+        if (!timeout) {
+          const failure = fail(identity, error, "The UI tree could not be read.");
+          if (failure.status !== 502) return failure;
+        }
+        const stage = read.connecting === undefined ? "phone_lookup" : read.connected === undefined ? "connection" : "response";
+        const reason = timeout ? "timeout" : "connection_failed";
+        const advice = uiAdvice(id, reason);
+        const timings = uiTimings(read);
+        return json({ error: timeout ? "timeout" : "request_failed", reason, stage, timings, ...advice,
+          message: `UI read ${timeout ? "timed out" : "failed"} after ${timings.total_ms} ms during ${stage}. ${advice.next_action}` },
+          timeout ? 504 : 502, { "Retry-After": "1" });
+      }
     },
     /** POST talkback {action, x?, y?, rate?}: one TalkBack step. The reply says what TalkBack said. */
     async talkback(request: Request, id: string) {

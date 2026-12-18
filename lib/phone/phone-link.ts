@@ -1,3 +1,4 @@
+import { waitUi, type UiRead } from "./ui-read.ts";
 import "server-only";
 import { NO_STORE } from "../http.ts";
 import { assertCodespaceName } from "../shared/codespace-name.ts";
@@ -406,17 +407,23 @@ export function createEmulyLinks({ token, tunnel, activity, observations, fetch:
       } catch (error) { release(); throw error; }
     },
     /** query is only for GET /screenshot (scale) and GET /ui (all, live, seen, wait). */
-    async request(phone: Owner, path: RunnerPath, body?: Record<string, unknown>, query?: Record<string, string>): Promise<Response> {
+    async request(phone: Owner, path: RunnerPath, body?: Record<string, unknown>, query?: Record<string, string>, read?: UiRead): Promise<Response> {
       assertCodespaceName(phone.codespaceName);
       if (!["/health", "/boot", "/stop", "/screenshot", "/ui", "/talkback", "/tap", "/key", "/agent-device-info", "/direct/revoke"].includes(path)) throw new Error("Invalid runner route");
       const { entry, release } = acquire(phone);
       try {
-        const connection = await entry.connection;
+        if (read) read.connecting = Date.now();
+        const connection = await (read ? waitUi(read, entry.connection) : entry.connection);
         const headers = new Headers({ "content-type": "application/json" });
+        if (read) {
+          read.signal.throwIfAborted();
+          read.connected = Date.now();
+          headers.set("x-emuly-ui-budget-ms", String(Math.max(1, read.deadline - read.connected - 500)));
+        }
         const search = query && (path === "/screenshot" || path === "/ui") ? `?${new URLSearchParams(query)}` : "";
         const response = await send(connection, phone, `${connection.url}${path}${search}`, { method: body ? "POST" : "GET", headers,
           body: body ? JSON.stringify(body) : undefined, redirect: "manual", cache: "no-store",
-          signal: AbortSignal.any([entry.abort.signal, AbortSignal.timeout(path === "/boot" ? BOOT_REQUEST_MS : path === "/stop" ? 180_000 : path === "/talkback" ? 60_000 : 20_000)]) });
+          signal: AbortSignal.any([entry.abort.signal, read?.signal ?? AbortSignal.timeout(path === "/boot" ? BOOT_REQUEST_MS : path === "/stop" ? 180_000 : path === "/talkback" ? 60_000 : 20_000)]) });
         // Consume before releasing the lease: a slow image must not lose its bridge to the idle timer.
         const bytes = await response.arrayBuffer();
         // /ui errors are JSON with a hint for the agent (ui-tree.mjs): pass them through.
@@ -428,6 +435,7 @@ export function createEmulyLinks({ token, tunnel, activity, observations, fetch:
         if (scale) forwarded["x-screenshot-scale"] = scale;
         return new Response(bytes, { status: response.status, headers: forwarded });
       } catch (error) {
+        if (read?.signal.aborted) throw read.signal.reason;
         // Log the kind of failure (timeout, abort, network code, HTTP status) without any runner output.
         const cause = error instanceof Error ? (error as Error & { cause?: { code?: string } }).cause?.code : undefined;
         console.error(`[runner] ${phone.codespaceName} ${path} failed:`, error instanceof RunnerResponseError ? error.message

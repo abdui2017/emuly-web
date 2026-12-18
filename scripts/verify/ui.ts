@@ -394,7 +394,7 @@ const VIDEO_SCENARIOS: [string, Scenario][] = [
       args: [createHash("sha256").update(key).digest("base64url"), new Date().toISOString(), new Date(Date.now() + 3_600_000).toISOString()] });
     const screens = [
       [{ label: "Gmail", left: 10, top: 10, width: 20, height: 10 }, { label: "Card", left: 0, top: 50, width: 100, height: 30 }, { label: "Buy", left: 80, top: 60, width: 15, height: 10 }],
-      [{ label: "Compose", left: 60, top: 80, width: 30, height: 10 }]];
+      [{ label: "Disabled", disabled: true, left: 10, top: 20, width: 10, height: 10 }, { label: "Compose", left: 60, top: 80, width: 30, height: 10 }]];
     let reads = 0, screen = 0, broken = false;
     const elements = async (context: BrowserContext) => {
       await context.route(/\/app\/phones\/[^/]+\/ui(\?|$)/, route => { reads++;
@@ -433,6 +433,9 @@ const VIDEO_SCENARIOS: [string, Scenario][] = [
       check(taps().length === 3, `${taps().length} taps after element.click()`);
       at(taps()[2], 20, 15);
       await until(async () => check(await button("Compose").getAttribute("aria-disabled") === null, "Compose stays disabled"), 5000);
+      await button("Disabled").evaluate(node => (node as HTMLElement).click());
+      await button("Disabled").press("Enter");
+      check(taps().length === 3, "a disabled control sent a tap");
       await button("Compose").press("Enter");
       check(taps().length === 4 && !video.inputs.some(input => input.type === "key"), "Enter did not tap once, or also went to the phone as a key");
       await until(async () => check(await button("Compose").getAttribute("aria-disabled") === null, "Compose stays disabled"), 5000);
@@ -441,8 +444,12 @@ const VIDEO_SCENARIOS: [string, Scenario][] = [
       check(video.inputs.filter(input => input.action === "move").length >= 5, "a swipe from a button did not reach the phone");
       await tab.page.addStyleTag({ content: '[aria-label="Phone screen elements"] button { box-shadow: inset 0 0 0 1px #fff; color: #fff !important }' });
       await tab.page.screenshot({ path: shot("screen-elements") });
-await until(async () => check(await button("Compose").getAttribute("aria-disabled") === null, "Compose stays disabled"), 5000);
-      broken = true; // The screen never holds still: the old buttons go, and the picture takes clicks again.
+      await until(async () => check(await button("Compose").getAttribute("aria-disabled") === null, "Compose stays disabled"), 5000);
+      broken = true; // Even without local input a failed background refresh invalidates the old controls.
+      await button("Compose").waitFor({ state: "detached", timeout: 8000 });
+      broken = false;
+      await button("Compose").waitFor({ timeout: 8000 });
+      broken = true;
       const before = taps().length;
       await button("Compose").click();
       await button("Compose").waitFor({ state: "detached", timeout: 12_000 });

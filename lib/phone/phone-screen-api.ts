@@ -1,3 +1,4 @@
+import { uiRead, waitUi, type UiRead } from "./ui-read.ts";
 import "server-only";
 import { NO_STORE, apiError, json as okJson } from "../http.ts";
 import { crossOrigin } from "../auth/origin.ts";
@@ -78,7 +79,7 @@ export function createPhoneScreenApi({ user, phone, runner }: {
 export function createPhoneElementsApi({ user, phone, runner }: {
   user: () => Promise<{ id: number } | null>;
   phone: (userId: number, id: string) => ScreenPhone | undefined | Promise<ScreenPhone | undefined>;
-  runner: (userId: number, id: string, path: RunnerPath, body: undefined, query: Record<string, string>) => Promise<Response>;
+  runner: (userId: number, id: string, path: RunnerPath, body: undefined, query: Record<string, string>, known?: string, read?: UiRead) => Promise<Response>;
 }) {
   return async function elements(request: Request, id: string) {
     const identity = await user();
@@ -91,11 +92,12 @@ export function createPhoneElementsApi({ user, phone, runner }: {
       const notReady = phoneNotReady(id, stored);
       return okJson(notReady.body, 409, notReady.headers);
     }
+    const read = uiRead(request.signal);
     try {
       const query = new URL(request.url).searchParams, seen = query.get("seen");
-      const response = await runner(identity.id, id, "/ui", undefined, { live: "1",
-        ...(seen && /^[a-f0-9]{16}$/.test(seen) ? { seen, wait: query.get("after") === "input" ? "2000" : "8000" } : {}) });
-      const tree = await response.json().catch(() => null) as { width?: unknown; height?: unknown; nodes?: unknown; version?: unknown; unchanged?: unknown; slow?: unknown } | null;
+      const response = await waitUi(read, runner(identity.id, id, "/ui", undefined, { live: "1",
+        ...(seen && /^[a-f0-9]{16}$/.test(seen) ? { seen, wait: query.get("after") === "input" ? "2000" : "8000" } : {}) }, undefined, read));
+      const tree = await response.json().catch(() => null) as { reason?: unknown; width?: unknown; height?: unknown; nodes?: unknown; version?: unknown; unchanged?: unknown; slow?: unknown } | null;
       if (response.ok && tree?.unchanged === true) return okJson({ unchanged: true });
       if (response.ok && Array.isArray(tree?.nodes)) {
         // A runner older than 85 sends no screen size, so the elements have no place on the page.
@@ -106,7 +108,11 @@ export function createPhoneElementsApi({ user, phone, runner }: {
           width: tree.width, height: tree.height, elements: screenElements(tree.nodes, tree.width, tree.height) });
       }
       if (response.status === 404) return apiError("runner_update_required", "The phone runner is too old to list screen elements.", 503);
+      if (tree?.reason === "busy") return okJson({ error: "ui_unavailable", reason: "busy", message: "Another tool is reading Android. Use the live video until it finishes." }, 503);
       return apiError("ui_unavailable", "The screen elements could not be read.", 503);
-    } catch { return apiError("request_failed", "The screen elements could not be read.", 502); }
+    } catch {
+      if (read.signal.aborted) return apiError("timeout", "The screen elements timed out. Use the live video.", 504);
+      return apiError("request_failed", "The screen elements could not be read.", 502);
+    }
   };
 }

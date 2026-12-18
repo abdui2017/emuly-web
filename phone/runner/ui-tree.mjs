@@ -15,8 +15,10 @@
 // but the tree can possibly still give their text, here and in the fast reader (UiReader.java). Not checked
 // yet. If it does, decide if agents can read it. If not, leave those windows out.
 
+import { AsyncLocalStorage } from "node:async_hooks";
+
 export const UI_TRY_DELAYS_MS = [300, 700, 1200];
-// The phone link gives the runner 20 s. Stop retrying before that.
+// The phone link reserves the remaining second for transport.
 export const UI_BUDGET_MS = 14_000;
 /** Chrome needs about 0.2 s to give its web page again. */
 const WEB_WAKE_MS = 500;
@@ -28,6 +30,48 @@ const DUMP_TIMEOUT_MS = 8_000;
 
 export class UiError extends Error {
   constructor(status, code, message, reason) { super(message); this.status = status; this.code = code; this.reason = reason; }
+}
+
+// Each request owns its budget, even when it waits behind another dump. The Java
+// reader is shared, so cancelling one caller must not kill another caller's session.
+const reads = new AsyncLocalStorage();
+const expired = () => new UiError(503, "ui_unavailable", "The UI read timed out. Request a fresh screenshot or retry once after 1 s.", "timeout");
+export function uiRemaining() {
+  const read = reads.getStore();
+  if (!read) return Infinity;
+  const ms = read.end - Date.now();
+  if (read.signal.aborted || ms <= 0) throw expired();
+  return ms;
+}
+
+export function uiAdb(adb) {
+  return async (args, options) => adb(args, { ...options, signal: reads.getStore()?.signal,
+    timeout: Math.min(options.timeout, uiRemaining()) });
+}
+
+export async function runUiRead(work, signal, budgetMs = UI_BUDGET_MS) {
+  const start = Date.now();
+  const ms = Math.min(UI_BUDGET_MS, Math.max(1, Math.floor(budgetMs)));
+  const timer = AbortSignal.timeout(ms);
+  const read = { end: start + ms, signal: AbortSignal.any([signal, timer]), queueMs: 0 };
+  let cancel;
+  const cancelled = new Promise((_, reject) => {
+    cancel = () => reject(read.signal.reason instanceof UiError ? new UiError(503, "ui_unavailable", read.signal.reason.message, "busy") : expired());
+    read.signal.addEventListener("abort", cancel, { once: true });
+  });
+  const timings = () => {
+    const now = Date.now();
+    return { runner_ms: now - start, queue_ms: read.queuedAt === undefined ? read.queueMs : now - read.queuedAt };
+  };
+  try {
+    if (read.signal.aborted) throw expired();
+    const value = await Promise.race([reads.run(read, work), cancelled]);
+    return { ...value, timings: timings() };
+  } catch (error) {
+    const failure = error instanceof UiError ? error : new UiError(503, "ui_unavailable", "Android could not read the current screen.", "reader_failed");
+    failure.timings = timings();
+    throw failure;
+  } finally { read.signal.removeEventListener("abort", cancel); }
 }
 
 /**
@@ -189,8 +233,9 @@ export function createUiReader({ adb, adbDumping = () => false, now = Date.now, 
   delays = UI_TRY_DELAYS_MS, budgetMs = UI_BUDGET_MS }) {
   let queue = Promise.resolve();
 
-  async function attempt() {
-    try { return String(await adb(["exec-out", "uiautomator", "dump", "/dev/tty"], { timeout: DUMP_TIMEOUT_MS })); }
+  async function attempt(end) {
+    if (now() >= end) throw expired();
+    try { return String(await adb(["exec-out", "uiautomator", "dump", "/dev/tty"], { timeout: Math.max(1, Math.min(DUMP_TIMEOUT_MS, end - now())) })); }
     catch (error) { return `${error?.stdout ?? ""}\n${error?.stderr ?? ""}\n${error?.killed ? "timed out" : ""}`; }
   }
 
@@ -208,30 +253,35 @@ export function createUiReader({ adb, adbDumping = () => false, now = Date.now, 
   const wake = () => wakeWeb(adb, now()).catch(() => {});
 
   /** The dump after a wakeWeb(), or the old one when it fails. */
-  async function woke(old) {
+  async function woke(old, end) {
     await wake();
     await sleep(WEB_WAKE_MS);
-    const again = await attempt();
+    const again = await attempt(end);
     return parseUi(again) ? again : old;
   }
 
   /** keyboard: leave out what the open keyboard covers. `uiautomator dump` does not know about it. */
-  async function read({ all = false, keyboard = false } = {}) {
-    const started = now();
+  async function read({ all = false, keyboard = false } = {}, started) {
+    const context = reads.getStore();
+    if (context) { context.queueMs = now() - started; context.queuedAt = undefined; }
+    const end = Math.min(started + budgetMs, now() + uiRemaining());
+    if (now() >= end) throw expired();
     const size = screenSize();
     let last = "", tries = 0, adbDump = false, woken = false;
     for (;;) {
       tries++;
       adbDump ||= adbDumping();
-      last = await attempt();
+      last = await attempt(end);
+      uiRemaining();
+      if (/already registered|UiAutomationService/i.test(last)) break;
       adbDump ||= adbDumping();
       if (!woken && webAsleep(last)) {
         woken = true;
-        last = await woke(last);
-        if (webEmpty(last) && now() - started < WEB_RESTART_BEFORE_MS) {
+        last = await woke(last, end);
+        if (webEmpty(last) && now() - started < WEB_RESTART_BEFORE_MS && now() + WEB_OFF_MS + WEB_WAKE_MS < end) {
           await wake();
           await sleep(WEB_OFF_MS);
-          last = await woke(last);
+          last = await woke(last, end);
         }
       } else if (!woken && webEmpty(last)) { woken = true; await wake(); } // The next read finds it asleep.
       let tree = parseUi(last, { all });
@@ -244,15 +294,20 @@ export function createUiReader({ adb, adbDumping = () => false, now = Date.now, 
       }
       if (tree) return { ...tree, ...displaySize(await size, tree.rotation), tries, ms: now() - started };
       const delay = delays[tries - 1];
-      if (delay === undefined || now() - started + delay > budgetMs) break;
+      if (delay === undefined || now() + delay >= end) break;
       await sleep(delay);
     }
     const reason = uiFailureReason(last, adbDump);
     console.log(`[ui] failed tries=${tries} reason=${reason}`);
-    throw new UiError(503, "ui_unavailable", `No UI tree after ${tries} tries: ${REASON_TEXT[reason]}. The screen may still be changing ` +
-      "(an animation, an app start or a dialog). Wait 1 s and retry. If agent-device or another UiAutomation tool runs, " +
-      "stop it first. GET /screenshot works in every case.", reason);
+    throw new UiError(503, "ui_unavailable", `No UI tree after ${tries} tries: ${REASON_TEXT[reason]}. Use GET /screenshot for a fresh image.`, reason);
   }
 
-  return { read: options => { const run = queue.then(() => read(options)); queue = run.catch(() => {}); return run; } };
+  return { read: options => {
+    const queued = now();
+    const context = reads.getStore();
+    if (context) context.queuedAt = Date.now();
+    const run = queue.then(() => read(options, queued));
+    queue = run.catch(() => {});
+    return run;
+  } };
 }

@@ -47,7 +47,8 @@ export function useScreenElements(id: string, staleRef: RefObject<(() => void) |
       if (started !== epoch) { schedule(Math.max(0, markedAt + SETTLE_MS - Date.now())); return; } // An input came during the read: this tree can be old.
       if (result && "unchanged" in result) settle();
       else if (result) { seen = result.version; slow = !seen || !!result.slow; setTree(result); settle(); }
-      else { seen = undefined; slow = true; if (waiting) { setTree(null); settle(); } }
+      // A background refresh can fail after an external screen change, with no local input.
+      else { seen = undefined; slow = true; setTree(null); settle(); }
       schedule(slow ? IDLE_MS : NEXT_MS);
     }
     const mark = () => {

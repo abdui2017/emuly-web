@@ -139,8 +139,13 @@ short JSON, not XML:
   guessing coordinates from a screenshot. Read the tree again after the screen changes.
 - The first dump after a screen change often fails with "null root node", because the window
   is not ready. The route retries up to 4 times (`tries` shows how many it needed).
-- A `503` with `ui_unavailable` means every try failed. The screen may still be changing, or
-  another UiAutomation tool (agent-device) runs. Wait 1 s and retry once, then use a screenshot.
+- Allow 20 seconds on the client. The server gives a read 15 seconds after authentication.
+  `timings.total_ms` includes the connection. When available, `connection_ms` measures the
+  wait for the link and `runner_ms` includes `queue_ms` and `extraction_ms`.
+- When a read fails, discard old tap points. Follow `next_action` and respect `max_retries`.
+  For `reason: "busy"`, use a screenshot or the active reader. If you own the agent-device
+  session, run `agent-device close` there to switch back, then request a fresh tree.
+  For a transient timeout wait `retry_after` seconds and try once, then use a screenshot.
 - A `503` with `runner_update_required` means the phone's runner is older than this route.
   Send `POST /v1/phones/<id>/apps/update` and repeat it until it returns `{"status":"ready"}`, then retry.
   If you cannot update it, use the adb recipe below.
