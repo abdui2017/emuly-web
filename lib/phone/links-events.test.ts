@@ -92,6 +92,15 @@ test("a links event is stored once, raises install_version and keeps order", asy
   assert.equal(await fullVersion(), versionBefore, "no full page render");
 });
 
+test("a newer empty summary keeps a delayed open port from reappearing", async () => {
+  const client = await database();
+  assert.equal((await send(client, event(3, { links: [] }))).body.result, "applied");
+  assert.equal((await send(client, event(5, { links: [] }))).body.result, "already");
+  assert.equal((await send(client, event(4, { links: [{ port: 3000, route: "ssh", open: true }] }))).body.result, "stale");
+  assert.deepEqual(await storedLinks(client, 1, "p1"), { links: [], egress });
+  assert.equal(await installVersion(client), 1);
+});
+
 test("forged, bad, too large and stopped-phone events change nothing", async () => {
   const client = await database();
   assert.equal((await send(client, event(1, {}, "space-a", "x".repeat(48)))).status, 401);
