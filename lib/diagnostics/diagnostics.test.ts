@@ -425,6 +425,33 @@ test("deleted phones reject new writes but reconciliation closes old server step
   } finally { f.close(); }
 });
 
+test("finished parents keep their outcome while stale server steps close once, ten per pass", async () => {
+  const f = await fixture();
+  try {
+    const id = (await f.store.operation(1, "phone-aaaa", "delete"))!;
+    for (let i = 0; i < 12; i++) await f.store.mark(id, "github_delete", { outcome: "running", finishedAt: undefined });
+    assert.equal(await f.store.write(id, record), true); // A remote setup step belongs to its collector.
+    await f.store.finish(id, "succeeded");
+    const count = async () => (await f.database.execute("SELECT count(*) AS n FROM diagnostic_steps WHERE outcome = 'interrupted'")).rows[0]?.n;
+    await f.database.execute(`UPDATE diagnostic_steps SET observed_at = '${ts}'`);
+    await f.store.reconcile();
+    assert.equal(await count(), 0, "parent just finished");
+    await f.database.executeMultiple(`UPDATE diagnostic_operations SET finished_at = '${ts}';
+      UPDATE diagnostic_steps SET observed_at = '2099-01-01T00:00:00.000Z' WHERE producer = 'server' AND sequence = 1;`);
+    await f.store.reconcile();
+    assert.equal(await count(), 10, "one pass is bounded");
+    await f.store.reconcile();
+    assert.equal(await count(), 11, "recent step still open");
+    await f.database.execute(`UPDATE diagnostic_steps SET observed_at = '${ts}'`);
+    await f.store.reconcile();
+    await f.store.reconcile();
+    assert.equal(await count(), 12);
+    assert.equal((await f.database.execute("SELECT outcome FROM diagnostic_operations")).rows[0]?.outcome, "succeeded");
+    assert.equal((await f.database.execute("SELECT outcome FROM diagnostic_steps WHERE producer = 'setup'")).rows[0]?.outcome, "running");
+    assert.equal((await f.database.execute("SELECT sum(samples) AS n FROM diagnostic_daily WHERE outcome = 'interrupted'")).rows[0]?.n, 12);
+  } finally { f.close(); }
+});
+
 test("quiet operations retain completion evidence and recent or booting runs stay open", async () => {
   const f = await fixture();
   try {

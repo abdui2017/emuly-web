@@ -151,9 +151,17 @@ function diagnosticQueries(database: DatabaseQueries, starts: Map<string, number
   }
   async function reconcile() {
     if (!allowed()) return;
-    // Every query below needs a running operation. The partial index diagnostic_operations_running makes this read 0 or 1 row.
-    if (!(await database.execute("SELECT 1 FROM diagnostic_operations WHERE outcome = 'running' LIMIT 1")).rows[0]) return;
     const cutoff = new Date(Date.now() - ABANDONED_AFTER_MS).toISOString();
+    // A parent can finish before its last server step. Give late results time to arrive,
+    // then close only stale steps, even when no operations are running anymore.
+    const stale = await database.execute({ sql: `SELECT s.operation_id, s.record, o.release
+      FROM diagnostic_steps s INDEXED BY diagnostic_steps_server_running
+      JOIN diagnostic_operations o ON o.id = s.operation_id
+      WHERE s.producer = 'server' AND s.outcome = 'running' AND s.observed_at < ?
+        AND o.outcome != 'running' AND o.finished_at < ?
+      ORDER BY s.observed_at LIMIT 10`, args: [cutoff, cutoff] });
+    for (const row of stale.rows) await interruptStep(String(row.operation_id), String(row.release), String(row.record));
+    if (!(await database.execute("SELECT 1 FROM diagnostic_operations WHERE outcome = 'running' LIMIT 1")).rows[0]) return;
     await closeQuietViewingSessions(cutoff);
     // One observer can outlive many requests. Use inactivity, including for operations
     // adopted by an earlier reconciliation, but leave ongoing phone transitions alone.
@@ -179,10 +187,11 @@ function diagnosticQueries(database: DatabaseQueries, starts: Map<string, number
   // phone or a newer run blocks normal writes, but must not strand its old diagnostics.
   async function interruptServerSteps(id: string, version: string) {
     const steps = await database.execute({ sql: "SELECT record FROM diagnostic_steps WHERE operation_id = ? AND producer = 'server' AND outcome = 'running' LIMIT 2048", args: [id] });
-    for (const step of steps.rows) {
-      const r = validateStep(JSON.parse(String(step.record)));
-      if (r) await persistStep(id, { ...r, finishedAt: new Date().toISOString(), outcome: "interrupted", quality: "missing", errorCode: "observer_shutdown" }, version);
-    }
+    for (const step of steps.rows) await interruptStep(id, version, String(step.record));
+  }
+  async function interruptStep(id: string, version: string, record: string) {
+    const r = validateStep(JSON.parse(record));
+    if (r) await persistStep(id, { ...r, finishedAt: new Date().toISOString(), outcome: "interrupted", quality: "missing", errorCode: "observer_shutdown" }, version);
   }
   /**
    * A viewing session ends when no step arrives for ABANDONED_AFTER_MS. The open session lives in the memory
