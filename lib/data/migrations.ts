@@ -677,4 +677,6 @@ export const MIGRATIONS = [
   END;`,
   // Idle stop, keep-awake and runner updates only need running phones each minute.
   `CREATE INDEX phones_running ON phones(state, user_id) WHERE state = 'running';`,
+  // Diagnostic writes check that the run still belongs to a live phone.
+  `CREATE INDEX phones_diagnostic_run ON phones(diagnostic_run_id) WHERE state != 'deleted';`,
 ];

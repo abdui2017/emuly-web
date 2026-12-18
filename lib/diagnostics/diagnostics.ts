@@ -155,25 +155,33 @@ function diagnosticQueries(database: DatabaseQueries, starts: Map<string, number
     if (!(await database.execute("SELECT 1 FROM diagnostic_operations WHERE outcome = 'running' LIMIT 1")).rows[0]) return;
     const cutoff = new Date(Date.now() - ABANDONED_AFTER_MS).toISOString();
     await closeQuietViewingSessions(cutoff);
-    // On Vercel many instances run at once, each with its own observer id. Another observer's
-    // record is abandoned only when no function could still be writing it: older than the
-    // longest function run, with no step observed since.
+    // One observer can outlive many requests. Use inactivity, including for operations
+    // adopted by an earlier reconciliation, but leave ongoing phone transitions alone.
     // The unary + keeps SQLite off diagnostic_retention, so it uses the small diagnostic_operations_running index.
-    const abandoned = (await database.execute({ sql: `SELECT o.id FROM diagnostic_operations o
-      WHERE o.observer_id != ? AND o.outcome = 'running' AND o.kind != 'viewing_session' AND +o.started_at < ?
-      AND NOT EXISTS (SELECT 1 FROM diagnostic_steps s WHERE s.operation_id = o.id AND s.observed_at >= ?) LIMIT 100`, args: [observer, cutoff, cutoff] })).rows;
+    const abandoned = (await database.execute({ sql: `SELECT o.id, o.release,
+        EXISTS (SELECT 1 FROM diagnostic_steps s WHERE s.operation_id = o.id AND s.outcome = 'succeeded'
+          AND s.code = CASE WHEN o.kind IN ('create','resume','boot_retry') THEN 'android_boot'
+            WHEN o.kind IN ('stop','keep') THEN 'github_stop' WHEN o.kind = 'delete' THEN 'github_delete' END) AS completed
+      FROM diagnostic_operations o
+      WHERE o.outcome = 'running' AND o.kind != 'viewing_session' AND +o.started_at < ?
+      AND NOT EXISTS (SELECT 1 FROM diagnostic_steps s WHERE s.operation_id = o.id AND s.observed_at >= ?)
+      AND NOT EXISTS (SELECT 1 FROM phones p WHERE p.diagnostic_run_id = o.run_id AND p.state != 'deleted'
+        AND (p.state IN ('pending','creating','starting','booting','stopping')
+          OR (p.state = 'running' AND p.android_state IN ('booting','stopping'))))
+      LIMIT 10`, args: [cutoff, cutoff] })).rows;
     for (const row of abandoned) {
-      await store.mark(String(row.id), "observer_restart", { outcome: "unknown", errorCode: "coverage_missing", quality: "missing" });
-      await database.execute({ sql: "UPDATE diagnostic_operations SET observer_id = ? WHERE id = ?", args: [observer, row.id] });
+      const id = String(row.id);
+      await interruptServerSteps(id, String(row.release));
+      await finish(id, Number(row.completed) ? "succeeded" : "interrupted");
     }
-    const rows = (await database.execute({ sql: `SELECT s.operation_id, s.record FROM diagnostic_steps s JOIN diagnostic_operations o ON o.id = s.operation_id
-      WHERE s.producer = 'server' AND s.producer_run_id != ? AND s.outcome = 'running' AND o.outcome = 'running' AND s.observed_at < ? LIMIT 500`, args: [observer, cutoff] })).rows;
-    for (const row of rows) {
-      const r = validateStep(JSON.parse(String(row.record)));
-      if (r) {
-        await write(String(row.operation_id), { ...r, finishedAt: new Date().toISOString(), outcome: "interrupted", errorCode: "observer_shutdown", quality: "missing" });
-        await store.mark(String(row.operation_id), "observer_restart", { outcome: "unknown", errorCode: "coverage_missing", quality: "missing" });
-      }
+  }
+  // Only finalize existing server records inside reconciliation's transaction. A deleted
+  // phone or a newer run blocks normal writes, but must not strand its old diagnostics.
+  async function interruptServerSteps(id: string, version: string) {
+    const steps = await database.execute({ sql: "SELECT record FROM diagnostic_steps WHERE operation_id = ? AND producer = 'server' AND outcome = 'running' LIMIT 2048", args: [id] });
+    for (const step of steps.rows) {
+      const r = validateStep(JSON.parse(String(step.record)));
+      if (r) await persistStep(id, { ...r, finishedAt: new Date().toISOString(), outcome: "interrupted", quality: "missing", errorCode: "observer_shutdown" }, version);
     }
   }
   /**
@@ -185,19 +193,14 @@ function diagnosticQueries(database: DatabaseQueries, starts: Map<string, number
    *   - otherwise → "succeeded"
    */
   async function closeQuietViewingSessions(cutoff: string) {
-    const quiet = (await database.execute({ sql: `SELECT o.id,
+    const quiet = (await database.execute({ sql: `SELECT o.id, o.release,
         EXISTS (SELECT 1 FROM diagnostic_steps s WHERE s.operation_id = o.id AND s.producer = 'server' AND s.outcome = 'running') AS cut,
         EXISTS (SELECT 1 FROM diagnostic_steps s WHERE s.operation_id = o.id AND s.outcome = 'failed') AS failed
       FROM diagnostic_operations o WHERE o.kind = 'viewing_session' AND o.outcome = 'running' AND o.started_at < ?
       AND NOT EXISTS (SELECT 1 FROM diagnostic_steps s WHERE s.operation_id = o.id AND s.observed_at >= ?) LIMIT 100`, args: [cutoff, cutoff] })).rows;
     for (const row of quiet) {
       const id = String(row.id);
-      if (Number(row.cut)) {
-        for (const step of (await database.execute({ sql: "SELECT record FROM diagnostic_steps WHERE operation_id = ? AND producer = 'server' AND outcome = 'running' LIMIT 2048", args: [id] })).rows) {
-          const r = validateStep(JSON.parse(String(step.record)));
-          if (r) await write(id, { ...r, finishedAt: new Date().toISOString(), outcome: "interrupted", quality: "missing", errorCode: "observer_shutdown" });
-        }
-      }
+      if (Number(row.cut)) await interruptServerSteps(id, String(row.release));
       await finish(id, Number(row.cut) ? "interrupted" : Number(row.failed) ? "failed" : "succeeded");
     }
   }

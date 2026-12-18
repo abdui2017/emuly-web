@@ -404,6 +404,52 @@ test("a second ticket before the first session is saved joins that session", asy
   } finally { open(); await createDiagnostics(slow).settled(); f.close(); }
 });
 
+test("deleted phones reject new writes but reconciliation closes old server steps exactly once", async () => {
+  const f = await fixture();
+  try {
+    const id = (await f.store.operation(1, "phone-aaaa", "delete"))!;
+    await f.store.mark(id, "github_delete", { outcome: "running", finishedAt: undefined });
+    await f.database.executeMultiple(`UPDATE phones SET state = 'deleted';
+      UPDATE diagnostic_operations SET started_at = '${ts}';
+      UPDATE diagnostic_steps SET observed_at = '${ts}';`);
+    assert.equal(await f.store.mark(id, "github_delete"), false);
+    await f.store.reconcile();
+    await f.store.reconcile();
+    const rows = (await f.database.execute("SELECT o.outcome, s.outcome AS step, s.record FROM diagnostic_operations o JOIN diagnostic_steps s ON s.operation_id = o.id")).rows;
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]?.outcome, "interrupted");
+    assert.equal(rows[0]?.step, "interrupted");
+    assert.equal(validateStep(JSON.parse(String(rows[0]?.record)))?.errorCode, "observer_shutdown");
+    assert.equal((await f.database.execute("SELECT sum(samples) AS n FROM diagnostic_daily WHERE outcome = 'interrupted'")).rows[0]?.n, 1);
+    assert.equal((await f.database.execute("SELECT state FROM phones")).rows[0]?.state, "deleted");
+  } finally { f.close(); }
+});
+
+test("quiet operations retain completion evidence and recent or booting runs stay open", async () => {
+  const f = await fixture();
+  try {
+    const outcome = async (id: string) => (await f.database.execute({ sql: "SELECT outcome FROM diagnostic_operations WHERE id = ?", args: [id] })).rows[0]?.outcome;
+    const detached = (await f.store.operation(1, "phone-aaaa", "create"))!;
+    await f.store.mark(detached, "android_boot");
+    const booting = (await f.store.operation(1, "phone-aaaa", "resume", true))!;
+    await f.store.mark(booting, "observer_restart", { outcome: "unknown" });
+    await f.database.executeMultiple(`UPDATE phones SET state = 'booting';
+      UPDATE diagnostic_operations SET started_at = '${ts}';
+      UPDATE diagnostic_steps SET observed_at = '${ts}';`);
+    await f.store.reconcile();
+    assert.equal(await outcome(detached), "succeeded");
+    assert.equal(await outcome(booting), "running");
+    await f.database.execute("UPDATE phones SET state = 'running', android_state = 'ready'");
+    await f.store.mark(booting, "setup_check");
+    await f.store.reconcile();
+    assert.equal(await outcome(booting), "running");
+    await f.database.execute(`UPDATE diagnostic_steps SET observed_at = '${ts}'`);
+    await f.store.reconcile();
+    assert.equal(await outcome(booting), "interrupted");
+    assert.equal((await f.database.execute("SELECT count(*) AS n FROM diagnostic_steps WHERE code = 'observer_restart'")).rows[0]?.n, 1);
+  } finally { f.close(); }
+});
+
 test("a quiet viewing session ends from stored steps: succeeded, failed, or interrupted only when work was cut off", async () => {
   const f = await fixture();
   try {
