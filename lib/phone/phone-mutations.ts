@@ -182,6 +182,10 @@ export function createPhoneService({ database, github, clock = Date.now, maxPhon
         }));
         booted = true;
       } catch (error) {
+        // TODO: Preserve distinct boot failure codes for emulator exit, Android startup timeout
+        // and connection loss. Capture only allowlisted diagnostics before reporting failure.
+        // Show users and agents elapsed time and recovery steps. Investigate a bounded retry
+        // only for confirmed transient failures after checking that no boot is still in progress.
         // Never expose runner output: log only the error kind and our own fixed message.
         const kind = !(error instanceof Error) ? "unknown"
           : error.message === "Android boot was not confirmed." ? `${error.name}: ${error.message}` : error.name;
@@ -1036,6 +1040,11 @@ export function createPhoneService({ database, github, clock = Date.now, maxPhon
       await recoverCreations(userId, spaces);
       for (const row of rows) {
         const space = spaces.find(item => item.name === row.codespace_name);
+        // TODO: Save two lease writes when GitHub reports Shutdown for an unchanged stopped phone.
+        // Keep the user lease. After the GitHub call, recheck ownership, state, metadata and retention.
+        // Use the locked path for active leases, open runs, pending keeps, setup or connection cleanup,
+        // missing stop diagnostics or any uncertainty. Test concurrent starts and detached stops,
+        // then compare Turso reads, writes and sync latency before rolling out.
         const lock = space ? await busy.acquire(row.id) : null;
         if (space && lock) {
           try {
