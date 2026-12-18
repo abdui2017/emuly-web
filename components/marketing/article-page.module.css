@@ -1,13 +1,16 @@
 .page { container-type: inline-size; background: var(--panel); }
-.page > nav { padding-block: 20px; }
-.page .start {
+.nav { max-width: 1080px; margin: auto; padding: 20px 24px; display: flex; align-items: center; justify-content: space-between; }
+.nav > div { display: flex; gap: 20px; align-items: center; font-size: 14px; font-weight: 500; }
+.nav a { color: var(--text); text-decoration: none; }
+.nav .start { display: inline-flex; gap: 6px; align-items: center; }
+.nav .start {
   background: var(--accent);
   color: var(--on-accent);
   padding: 9px 16px;
   border-radius: 9px;
   font-weight: 600;
 }
-.page .start:hover { filter: brightness(1.1); }
+.nav .start:hover { filter: brightness(1.1); }
 .page main {
   padding-top: 0;
   display: grid;
@@ -86,7 +89,7 @@
 }
 .contents a:is(:hover, :focus-visible, :target-current), .related a:hover { color: var(--accent); border-color: currentColor; }
 .body { min-width: 0; }
-.body section:first-child h2 { margin-top: 0; }
+.body > h2:first-child, .body section:first-child h2 { margin-top: 0; }
 .body h2 { margin-bottom: 20px; }
 .body li::marker { color: var(--accent); }
 .body table { border-collapse: separate; border-spacing: 0; border: 1px solid var(--line2); border-radius: 14px; overflow: hidden; }
@@ -95,7 +98,18 @@
 .body table tbody th { font-weight: 600; width: 23%; }
 .body table tbody tr:last-child > * { border: none; }
 .body table td:last-child { min-width: 0; }
-.body table:has(th:nth-child(3)) :is(th, td) { min-width: 140px; }
+@media (max-width: 680px) {
+  .body table:has(th:nth-child(3)) {
+    display: block;
+    thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+    tbody, tr, tbody th { display: block; width: 100%; }
+    tbody th { padding: 12px 16px; font-size: 16px; border: 0; }
+    tbody td { display: grid; grid-template-columns: 32% 1fr; gap: 12px; padding: 8px 16px; border: 0; }
+    td::before { content: attr(data-label); color: var(--dim); font-size: 13px; font-weight: 500; }
+    td:first-of-type { padding-top: 16px; }
+    td:last-child { padding-bottom: 16px; }
+  }
+}
 .body dl > div { border-top: 1px solid var(--line2); padding: 18px 0; }
 .body dd { margin: 6px 0 0; color: var(--dim); }
 .related a { display: flex; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--line2); padding: 12px 0; color: var(--text); text-decoration: none; }
@@ -109,9 +123,9 @@
   .contents a { border: none; padding: 0; color: var(--accent); text-decoration: underline; }
 }
 @media (max-width: 680px) {
-  .page > nav, .page main { padding-inline: 20px; }
-  .page > nav > div { gap: 10px; }
-  .page .start { font-size: 13px; padding: 8px 10px; }
+  .nav, .page main { padding-inline: 20px; }
+  .nav > div { gap: 10px; }
+  .nav .start { font-size: 13px; padding: 8px 10px; }
   .hero:has(.cover) { padding-right: var(--gutter); }
   .hero { --gutter: 20px; }
   .cover { display: none; }
@@ -126,4 +140,36 @@
   .meta img { grid-row: span 2; }
   .meta span:first-of-type { grid-column: 2 / -1; }
   .hero .meta span:nth-of-type(2) { padding: 0; border: none; }
+}
+
+.body :not(pre) > code { background: var(--bg); padding: .12em .3em; border-radius: 4px; font-size: .88em; }
+.body pre code { font: inherit; }
+.body ol { list-style: none; counter-reset: step; padding: 0; }
+.body ol li { counter-increment: step; position: relative; padding: 0 0 20px 44px; margin: 0; }
+.body ol li::before {
+  content: counter(step);
+  position: absolute;
+  left: 0;
+  width: 29px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  text-align: center;
+  font: 600 14px/29px var(--font-body), sans-serif;
+}
+.body ol li:not(:last-child)::after { content: ""; position: absolute; left: 14px; top: 33px; bottom: 4px; border-left: 1px solid var(--line); }
+.body ol li:last-child { padding-bottom: 0; }
+.body section > ul { list-style: none; padding: 0; }
+.body section > ul li { padding: 0 0 0 18px; margin-bottom: 16px; position: relative; }
+.body section > ul li::before { content: ""; position: absolute; top: .72em; left: 0; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+.body table tbody th { background: var(--bg); }
+.body table tbody tr:hover td { background: var(--bg); }
+.body table + p { margin-top: 12px; }
+.body figure { border-radius: 14px; }
+.body a { text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); }
+.body a:hover { text-decoration-color: currentColor; }
+@media (max-width: 420px) {
+  .nav { padding-inline: 14px; }
+  .nav > div { gap: 7px; }
+  .nav .start svg { display: none; }
 }

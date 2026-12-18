@@ -1,7 +1,5 @@
 import type { Metadata } from "next";
-import Link from "next/link";
-import { ThemeToggle } from "@/components/shell/theme-toggle";
-import { Brand } from "@/components/shell/topbar";
+import { GuideNav } from "@/components/marketing/guide-nav";
 import { REPO_URL } from "../../../lib/site-content";
 import s from "../faq/faq.module.css";
 import p from "./privacy.module.css";
@@ -18,7 +16,7 @@ export const metadata: Metadata = {
 
 export default function PrivacyPage() {
   return <div className={s.root}>
-    <nav className={s.nav} aria-label="Main"><Brand /><div><ThemeToggle /><Link href="/">Home</Link></div></nav>
+    <GuideNav />
     <main id="main-content" tabIndex={-1} className={`${s.main} ${p.body}`}>
       <h1>Privacy policy</h1>
       <p className={p.updated}>Last updated: 5 December 2026</p>

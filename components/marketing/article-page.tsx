@@ -1,12 +1,12 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import type { ReactNode } from "react";
-import { ThemeToggle } from "@/components/shell/theme-toggle";
-import { Brand } from "@/components/shell/topbar";
+import { GuideNav } from "@/components/marketing/guide-nav";
 import { KeyFacts } from "./key-facts";
 import { CodeBlock } from "./code-block";
 import { AUTHOR, articleJsonLd, formatDate, type Article, type Block } from "../../lib/articles/article";
 import s from "../../app/(marketing)/compare/compare.module.css";
+import { GuideCover } from "./guide-cover";
 import guide from "./article-page.module.css";
 
 export function articleMetadata(a: Article): Metadata {
@@ -39,14 +39,14 @@ function BlockView({ block }: { block: Block }) {
   // The facts line is in the header. The .md copy keeps the full list here.
   if ("facts" in block) return null;
   if ("code" in block) return <CodeBlock code={block.code} title={block.title} />;
-  if ("steps" in block) return <ol className={s.steps}>{block.steps.map((x, i) => <li key={i}>{inline(x)}</li>)}</ol>;
-  if ("list" in block) return <ul className={s.bullets}>{block.list.map(([k, v]) => <li key={k}><strong>{k}:</strong> {inline(v)}</li>)}</ul>;
+  if ("steps" in block) return <ol>{block.steps.map((x, i) => <li key={i}>{inline(x)}</li>)}</ol>;
+  if ("list" in block) return <ul>{block.list.map(([k, v]) => <li key={k}><strong>{k}:</strong> {inline(v)}</li>)}</ul>;
   const { head, rows, us, checked } = block.table;
   return <div className={s.tableWrap}>
     <table className={s.table}>
       <thead><tr>{head.map(h => <th key={h} scope="col">{h}</th>)}</tr></thead>
       <tbody>{rows.map(r => <tr key={r[0]} className={r[0] === us ? s.us : undefined}>
-        <th scope="row">{inline(r[0])}</th>{r.slice(1).map((c, i) => <td key={i} className={i === r.length - 2 ? s.wrapCell : undefined}>{inline(c)}</td>)}
+        <th scope="row">{inline(r[0])}</th>{r.slice(1).map((c, i) => <td key={i} data-label={head[i + 1]} className={i === r.length - 2 ? s.wrapCell : undefined}><span>{inline(c)}</span></td>)}
       </tr>)}</tbody>
     </table>
     {checked && <p className={s.note}>Checked <time dateTime={checked}>{formatDate(checked)}</time> on each service&apos;s own page.</p>}
@@ -55,10 +55,10 @@ function BlockView({ block }: { block: Block }) {
 
 export function ArticlePage({ article: a, cover }: { article: Article; cover?: string }) {
   return <div className={`${s.root} ${guide.page}`}>
-    <nav className={s.nav} aria-label="Main"><Brand /><div><ThemeToggle /><Link className={guide.start} href="/">Start a free phone ↗</Link></div></nav>
+    <GuideNav />
     <main id="main-content" tabIndex={-1} className={s.article}>
       <header className={guide.hero}>
-        <div className={guide.label}>Emuly guides</div>
+        <div className={guide.label}>{a.path.startsWith("/vs") || a.path.startsWith("/alternatives") ? "Comparisons" : "Emuly guides"}</div>
         <h1>{a.title}</h1>
         <p className={guide.intro}>{inline(a.answer)}</p>
         <p className={`${s.byline} ${guide.meta}`}>
@@ -68,7 +68,7 @@ export function ArticlePage({ article: a, cover }: { article: Article; cover?: s
           <span>{a.readMin} min read</span>
         </p>
         {a.tested && <p className={s.tested}>Tested on {formatDate(a.updated)}, {a.tested}.</p>}
-        {cover && <img className={guide.cover} src={cover} alt="" width={360} height={280} />}
+        {cover ? <img className={guide.cover} src={cover} alt="" width={360} height={280} /> : <GuideCover path={a.path} />}
       </header>
       <nav className={guide.contents} aria-label="On this page">
         <div className={guide.label}>On this page</div>
@@ -83,11 +83,11 @@ export function ArticlePage({ article: a, cover }: { article: Article; cover?: s
         {a.sections.map((x, i) => <section key={x.id} aria-labelledby={x.id}>
           <h2 id={x.id}>{x.title}</h2>
           {x.blocks.map((b, j) => <BlockView key={j} block={b} />)}
-          {i === 0 && a.sections.length > 2 && <p className={s.midCta}>Skip the setup: <Link href="/">start a free Android phone</Link> in your browser. One prompt and a GitHub sign-in.</p>}
+          {i === 0 && a.sections.length > 2 && <p className={s.midCta}><strong>Try it in your browser</strong> <Link href="/">Start a free phone →</Link></p>}
         </section>)}
         {a.notFor && <section aria-labelledby="not-for">
           <h2 id="not-for">Pick something else if</h2>
-          <ul className={s.bullets}>{a.notFor.map(([k, v]) => <li key={k}><strong>{k}:</strong> {inline(v)}</li>)}</ul>
+          <ul>{a.notFor.map(([k, v]) => <li key={k}><strong>{k}:</strong> {inline(v)}</li>)}</ul>
         </section>}
         {a.faq && <section aria-labelledby="faq">
           <h2 id="faq">FAQ</h2>

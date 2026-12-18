@@ -1,16 +1,16 @@
-.block { margin: 12px 0 24px; border-radius: 10px; overflow: hidden; background: #1e1f24; box-shadow: 0 1px 0 rgba(255,255,255,.04) inset, 0 8px 24px -12px rgba(0,0,0,.35); }
-.bar { display: flex; align-items: center; gap: 12px; padding: 10px 14px; background: #17181c; border-bottom: 1px solid rgba(255,255,255,.06); font: 12px var(--mono); color: #9aa0ab; }
+.block { margin: 12px 0 24px; border-radius: 10px; overflow: hidden; background: #111d33; box-shadow: 0 1px 0 rgba(255,255,255,.04) inset, 0 8px 24px -12px rgba(0,0,0,.35); }
+.bar { display: flex; align-items: center; gap: 12px; padding: 10px 14px; background: #0b1526; border-bottom: 1px solid rgba(255,255,255,.06); font: 12px var(--mono); color: #bccae2; }
 .dots { display: flex; gap: 6px; }
 .dots i { width: 10px; height: 10px; border-radius: 50%; background: #3a3c44; }
 .title { flex: 1; }
-.copy { font: inherit; color: #9aa0ab; background: none; border: 0; padding: 2px 6px; border-radius: 4px; cursor: pointer; }
+.copy { font: inherit; color: #e1ecff; background: #263650; border: 0; padding: 5px 9px; border-radius: 4px; cursor: pointer; }
 .copy:hover { color: #e6e8ec; background: rgba(255,255,255,.06); }
 .copy:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .pre { margin: 0; padding: 16px 0; overflow-x: auto; font: 13px/1.75 var(--mono); color: #d7dae0; }
-.pre code { display: block; min-width: max-content; }
+.pre code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
 .line { display: block; padding: 0 18px; border-left: 3px solid transparent; }
 .line:hover { background: rgba(255,255,255,.03); border-left-color: var(--accent); }
-.comment { color: #6b7280; font-style: italic; }
+.comment { color: #a3acbd; font-style: italic; }
 .cmd { color: #8be9fd; }
 .str { color: #a5d6a7; }
 .var { color: #f1c27d; }

@@ -1,23 +1,9 @@
 /* Article layout: one narrow column, plain prose, neutral colors, one accent. */
 .root { min-height: 100vh; }
-.nav { max-width: 1080px; margin: auto; padding: 28px 24px; display: flex; align-items: center; justify-content: space-between; }
-.nav > div { display: flex; gap: 20px; align-items: center; font-size: 14px; font-weight: 500; }
-.nav a { color: var(--text); text-decoration: none; }
-
 .article { max-width: 1080px; margin: auto; padding: 40px 24px 112px; font-size: 17px; line-height: 1.75; }
 .article p { margin: 0 0 20px; }
 .article a { color: var(--accent); text-underline-offset: 3px; }
 .article em { font-style: normal; font-weight: 600; }
-
-.head { margin-bottom: 36px; }
-.head .meta { font: 14px var(--mono); color: var(--dim); letter-spacing: -.02em; margin: 0 0 14px; }
-.head h1 { font: 800 clamp(34px, 5.4vw, 48px)/1.12 var(--font-display), sans-serif; letter-spacing: -.04em; margin: 0 0 16px; text-wrap: balance; }
-
-.toc { margin: 0 0 8px; }
-.toc ul { margin: 0; padding-left: 22px; list-style: disc; font-size: 17px; line-height: 2; }
-.toc li::marker { color: var(--dim); }
-.article .toc a { color: var(--text); text-decoration: none; border-bottom: 1px solid var(--accent); padding-bottom: 1px; transition: color .15s; }
-.article .toc a:hover { color: var(--accent); }
 
 .article h2 { font: 700 27px/1.25 var(--font-display), sans-serif; letter-spacing: -.03em; margin: 56px 0 16px; scroll-margin-top: 24px; }
 .article h3 { font-size: 19px; font-weight: 600; line-height: 1.4; margin: 32px 0 8px; scroll-margin-top: 24px; }
@@ -48,10 +34,6 @@
 .article .pick .tier { font: 13px/1.5 var(--mono); letter-spacing: -.02em; }
 .article .pick p:last-child { color: var(--text); }
 .mobileLabel { display: none; }
-.article .answer { font-size: 19px; line-height: 1.65; margin: 28px 0 0; max-width: 68ch; }
-.steps { margin: 0 0 20px; padding-left: 22px; }
-.steps li { margin: 0 0 8px; padding-left: 4px; }
-.steps li::marker { font: 14px var(--mono); color: var(--dim); }
 .facts { margin: 0 0 8px; border-top: 1px solid var(--line2); font-size: 15px; line-height: 1.55; }
 .facts div { display: grid; grid-template-columns: 200px 1fr; gap: 24px; padding: 11px 0; border-bottom: 1px solid var(--line2); }
 .facts dt { font-weight: 600; }
@@ -60,22 +42,14 @@
 .code { margin: 8px 0 20px; padding: 18px 20px; overflow-x: auto; border: 1px solid var(--line2); border-radius: 10px; background: var(--panel); font: 13px/1.7 var(--mono); }
 .table td.wrapCell { white-space: normal; min-width: 280px; }
 .article .callout { padding: 14px 18px; border-left: 2px solid var(--accent); background: var(--panel); border-radius: 0 8px 8px 0; font-size: 15px; line-height: 1.65; }
-.related { margin-top: 56px; padding-top: 20px; border-top: 1px solid var(--line2); }
-.article .relatedTitle { font: 13px var(--mono); color: var(--dim); margin: 0 0 8px; }
-.related ul { margin: 0; padding-left: 22px; line-height: 2; }
-.related li::marker { color: var(--dim); }
-.article .related a { color: var(--text); text-decoration: none; border-bottom: 1px solid var(--accent); }
-.article .related a:hover { color: var(--accent); }
-.bullets { margin: 0 0 20px; padding-left: 22px; }
-.bullets li { margin: 0 0 8px; padding-left: 4px; }
-.bullets li::marker { color: var(--dim); }
 .article .note { font-size: 14px; color: var(--dim); line-height: 1.6; }
 .article .byline { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin: 0; font-size: 14px; color: var(--dim); }
 .byline img { border-radius: 50%; }
 .article .byline a { color: var(--text); font-weight: 500; text-decoration: none; }
 .article .tested { margin: 10px 0 0; font: 13px var(--mono); color: var(--dim); letter-spacing: -.02em; }
-.article .midCta { margin: 24px 0 0; padding: 14px 18px; border: 1px solid var(--line2); border-radius: 10px; font-size: 15px; }
-.author { display: flex; gap: 16px; margin-top: 48px; padding: 20px; border: 1px solid var(--line2); border-radius: 12px; }
+.article .midCta a { text-decoration: none; font-weight: 600; }
+.article .midCta { margin: 24px 0 0; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding: 18px 22px; background: var(--bg); border-radius: 12px; font-size: 15px; }
+.author { display: flex; gap: 16px; margin-top: 48px; padding: 24px; background: var(--bg); border-radius: 14px; }
 .author img { border-radius: 50%; flex: none; }
 .article .author p { margin: 0 0 4px; font-size: 15px; line-height: 1.6; color: var(--dim); }
 .article .author p:first-child a { color: var(--text); font-weight: 600; text-decoration: none; }
