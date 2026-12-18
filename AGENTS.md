@@ -65,7 +65,7 @@ Run one test file: `node --expose-gc --conditions=react-server --test --experime
 - **Schema:** add a new entry at the end of `MIGRATIONS` in `lib/data/migrations.ts`. Never edit an old entry.
 - **Migrate production before you push** code that reads a new column. Vercel does not run migrations. Use the Turso CLI:
   ```sh
-  echo libsql://emuly-codewarnab.aws-ap-south-1.turso.io > url.txt
+  turso db show emuly --url > url.txt
   turso db tokens create emuly --expiration 1d > token.txt
   node --experimental-strip-types scripts/migrate-database.ts url.txt token.txt
   ```
