@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 280" fill="none">
+  <defs>
+    <linearGradient id="rim" x2=".85" y2=".6">
+      <stop stop-color="#c5deff"/><stop offset=".38" stop-color="#638bf8"/><stop offset=".88" stop-color="#2448b4"/><stop offset="1" stop-color="#82a5ff"/>
+    </linearGradient>
+    <linearGradient id="glass" x2=".8" y2="1">
+      <stop stop-color="#99ceff"/><stop offset=".52" stop-color="#477dfa"/><stop offset="1" stop-color="#1836a6"/>
+    </linearGradient>
+    <linearGradient id="gold" x2=".6" y2="1">
+      <stop stop-color="#fff6bc"/><stop offset=".48" stop-color="#ffd668"/><stop offset="1" stop-color="#ffa326"/>
+    </linearGradient>
+    <radialGradient id="shadow">
+      <stop stop-color="#2857d2" stop-opacity=".26"/><stop offset="1" stop-color="#2857d2" stop-opacity="0"/>
+    </radialGradient>
+    <g id="coin" stroke="#ed9522">
+      <circle cx="5" cy="2" r="30" fill="#ffa729"/>
+      <circle r="30" fill="url(#gold)"/>
+      <circle r="24" stroke="#fff4ae" stroke-width="2"/>
+      <path d="M9-10C6-16-10-15-10-7S10-2 10 7S-6 16-10 10M0-18V18" stroke="#ca700e" stroke-linecap="round" stroke-width="4"/>
+    </g>
+    <path id="spark" d="M0-14Q2-2 12 0Q2 2 0 14Q-2 2-12 0Q-2-2 0-14" fill="#709aff"/>
+  </defs>
+  <ellipse cx="180" cy="249" rx="110" ry="18" fill="url(#shadow)"/>
+  <g transform="rotate(-21 180 145)" stroke="#7ba1fc" opacity=".65">
+    <ellipse cx="180" cy="145" rx="166" ry="55" stroke-dasharray="4 5"/>
+    <ellipse cx="180" cy="145" rx="147" ry="42"/>
+  </g>
+  <g transform="translate(180 133) rotate(19) skewY(-8)">
+    <rect x="-51" y="-107" width="116" height="214" rx="23" fill="url(#rim)" stroke="#345ace"/>
+    <rect x="57" y="-55" width="5" height="32" rx="2.5" fill="#2854c1" stroke="#abcaff"/>
+    <rect x="-62" y="-107" width="116" height="214" rx="23" fill="#213f99" stroke="#bcdcff" stroke-width="2"/>
+    <rect x="-56" y="-101" width="104" height="202" rx="18" fill="url(#glass)"/>
+    <path d="M-56 33Q-29-24 48-46V-3Q-28 11-56 80" fill="#fff" opacity=".09"/>
+    <rect x="-21" y="-94" width="34" height="8" rx="4" fill="#19367e"/>
+    <path d="M-4-42Q1-6 32 0Q1 6-4 42Q-9 6-40 0Q-9-6-4-42" fill="white"/>
+    <path d="M-24 93H16" stroke="white" stroke-linecap="round" stroke-width="3"/>
+  </g>
+  <use href="#coin" transform="translate(93 173) rotate(-24) scale(.87 1.11)"/>
+  <use href="#coin" transform="translate(277 80) rotate(29) scale(.63 .8)"/>
+  <use href="#spark" x="100" y="66"/><use href="#spark" x="258" y="192"/>
+  <use href="#spark" transform="translate(278 174) scale(.52)"/>
+</svg>
