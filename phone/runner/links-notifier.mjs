@@ -39,16 +39,21 @@ export function createLinksNotifier({ read, send, file = LINKS_STATE_FILE, tickM
 
   async function nextSeq() {
     if (seq === undefined) {
-      const saved = await readFile(file, "utf8").then(text => Number(JSON.parse(text).seq), () => 0);
-      seq = Number.isSafeInteger(saved) && saved > 0 ? saved : 0;
+      try {
+        const saved = JSON.parse(await readFile(file, "utf8")).seq;
+        if (!Number.isSafeInteger(saved) || saved < 1) throw new Error("Invalid links sequence");
+        seq = saved;
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+        seq = 0;
+      }
     }
-    seq += 1;
-    try {
-      await mkdir(dirname(file), { recursive: true });
-      await writeFile(`${file}.new`, JSON.stringify({ seq }), { mode: 0o600 });
-      await rename(`${file}.new`, file);
-    } catch { log("[links] could not save seq"); }
-    return seq;
+    const next = seq + 1;
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(`${file}.new`, JSON.stringify({ seq: next }), { mode: 0o600 });
+    await rename(`${file}.new`, file);
+    seq = next;
+    return next;
   }
 
   async function checkOnce() {
@@ -63,9 +68,13 @@ export function createLinksNotifier({ read, send, file = LINKS_STATE_FILE, tickM
     const json = JSON.stringify(summary);
     const resend = failedAt !== undefined && now() - failedAt >= resendMs;
     if (json === lastJson && !resend) return;
+    // A restart must never reuse a published seq. Leave lastJson alone on failure
+    // so the next check retries the latest summary.
+    const saved = await nextSeq().catch(() => { log("[links] could not save seq"); });
+    if (saved === undefined) return;
     failedAt = undefined;
     lastJson = json;
-    queue.push("links", { seq: await nextSeq(), ...summary });
+    queue.push("links", { seq: saved, ...summary });
   }
 
   /** Reads the state again. Calls during a read join one more read, so the newest state wins. */

@@ -18,10 +18,10 @@ export async function applyLinksEvent(database: Client, codespace: string, event
     if (!phone) return "stale";
     const row = (await queries.execute({ sql: "SELECT seq, body FROM phone_links_state WHERE phone_id = ?", args: [phone.id] })).rows[0];
     const decision = decideLinksEvent(row && { seq: Number(row.seq), body: String(row.body) }, { seq: event.seq, body });
-    // Same state again (the push at a runner start): mark the row as current for this run.
-    // No version bump, because nothing that a page shows changed.
+    // Even unchanged state advances seq so a delayed push cannot restore an old link.
+    // Refresh this run's timestamp without waking the dashboard.
     if (decision === "already") {
-      await queries.execute({ sql: "UPDATE phone_links_state SET updated_at = ? WHERE phone_id = ?", args: [new Date(now).toISOString(), phone.id] });
+      await queries.execute({ sql: "UPDATE phone_links_state SET seq = ?, updated_at = ? WHERE phone_id = ?", args: [event.seq, new Date(now).toISOString(), phone.id] });
     }
     if (decision !== "apply") return decision;
     await queries.execute({ sql: `INSERT INTO phone_links_state (phone_id, seq, body, updated_at) VALUES (?, ?, ?, ?)

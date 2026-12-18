@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLinksNotifier, linksSummary } from "../../phone/runner/links-notifier.mjs";
@@ -46,6 +46,35 @@ test("sends only when the summary changed, with a rising seq kept on disk", asyn
   await restarted.check();
   await restarted.idle();
   assert.deepEqual(again.map(view => view.seq), [3]);
+});
+
+test("a failed counter write cannot publish a sequence the next runner will reuse", async t => {
+  const file = await folder(t);
+  const sent: View[] = [];
+  let open = false;
+  const start = () => createLinksNotifier({ file,
+    read: async () => ({ links: open ? [{ port: 3000, route: "ssh", open }] : [], egress: direct }),
+    send: async (view: View) => { sent.push(view); return true; } });
+  const first = start();
+  t.after(() => first.stop());
+  await first.check();
+  await first.idle();
+  await mkdir(`${file}.new`);
+  open = true;
+  await first.check();
+  await first.idle();
+  assert.equal(sent.length, 1);
+  await rmdir(`${file}.new`);
+  // The next tick must retry the same summary once the disk recovers.
+  await first.check();
+  await first.idle();
+  first.stop();
+  open = false;
+  const restarted = start();
+  t.after(() => restarted.stop());
+  await restarted.check();
+  await restarted.idle();
+  assert.deepEqual(sent.map(view => [view.seq, view.links.length]), [[1, 0], [2, 1], [3, 0]]);
 });
 
 test("during a slow send only the newest summary waits, and the old one is marked stale", async t => {
