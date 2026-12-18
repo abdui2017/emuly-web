@@ -7,7 +7,7 @@ import { openScrcpy } from "./scrcpy.mjs";
 import { createHub } from "./scrcpy-hub.mjs";
 import { createRecorder } from "./recording.mjs";
 import { gridOptions, makeGrid, scalePng, screenshotScale } from "./grid.mjs";
-import { createUiReader } from "./ui-tree.mjs";
+import { createUiReader, runUiRead, uiAdb, UI_BUDGET_MS } from "./ui-tree.mjs";
 import { createLiveUi, usesUiAutomation } from "./ui-live.mjs";
 import { openUiSession } from "./ui-session.mjs";
 import { createTalkback } from "./talkback-route.mjs";
@@ -72,9 +72,9 @@ function exclusive(work) {
   return result;
 }
 
-function run(cmd, args, { timeout = 60_000, binary = false, env = process.env } = {}) {
+function run(cmd, args, { timeout = 60_000, binary = false, env = process.env, signal } = {}) {
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { timeout, env, maxBuffer: 64 * 1024 * 1024, encoding: binary ? "buffer" : "utf8" },
+    execFile(cmd, args, { timeout, env, signal, maxBuffer: 64 * 1024 * 1024, encoding: binary ? "buffer" : "utf8" },
       (error, stdout, stderr) => error ? reject(Object.assign(error, { stdout, stderr })) : resolve(stdout));
   });
 }
@@ -476,9 +476,10 @@ function screenshot() {
 }
 
 // The UI tree from `uiautomator dump` (ui-tree.mjs), for when the fast reader cannot run.
-const ui = createUiReader({ adb, adbDumping: () => adbDumps > 0 });
+const readAdb = uiAdb(adb);
+const ui = createUiReader({ adb: readAdb, adbDumping: () => adbDumps > 0 });
 // GET /ui and GET /ui?live=1 (ui-live.mjs): the fast reader, for agents and for the phone page.
-const liveUi = createLiveUi({ adb, videoAt: () => scrcpy.lastChangeAt(), inputAt: () => inputAt, dump: options => ui.read({ ...options, keyboard: true }), open: () => openUiSession({ adb, ADB, SERIAL }) });
+const liveUi = createLiveUi({ adb: readAdb, videoAt: () => scrcpy.lastChangeAt(), inputAt: () => inputAt, dump: options => ui.read({ ...options, keyboard: true }), open: () => openUiSession({ adb: readAdb, ADB, SERIAL }) });
 // POST /talkback (talkback.mjs): TalkBack gestures through the emulator console.
 const talkback = createTalkback({ adb, adbPath: ADB, espeakApk: join(ROOT, "runner", "espeak-ng.apk"), piperApk: join(ROOT, "runner", "piper-tts.apk"), screenChanged: () => screenChanged(),
   // recorder is made later in this file; a line comes only after a TalkBack step, so it exists then.
@@ -705,8 +706,12 @@ const server = createServer(async (req, res) => {
       return res.end(jpeg);
     }
     if (req.method === "GET" && path === "/ui") {
-      if (url.searchParams.get("live") !== "1") return send(200, await liveUi.snapshot({ all: url.searchParams.get("all") === "1" }));
-      return send(200, await liveUi.read({ seen: url.searchParams.get("seen") ?? undefined, waitMs: Number(url.searchParams.get("wait")) || 0 }));
+      const client = new AbortController();
+      res.once("close", () => client.abort());
+      const work = () => url.searchParams.get("live") !== "1"
+        ? liveUi.snapshot({ all: url.searchParams.get("all") === "1" })
+        : liveUi.read({ seen: url.searchParams.get("seen") ?? undefined, waitMs: Number(url.searchParams.get("wait")) || 0 });
+      return send(200, await runUiRead(work, AbortSignal.any([client.signal, liveUi.interrupt]), Number(req.headers["x-emuly-ui-budget-ms"]) || UI_BUDGET_MS));
     }
     // A smaller screenshot (?scale=0.5) costs the agent fewer image tokens. No scale: the full PNG.
     if (req.method === "GET" && path === "/screenshot" && url.searchParams.has("scale")) {
@@ -728,8 +733,9 @@ const server = createServer(async (req, res) => {
     if (path.startsWith("/agent-device/")) {
       screenChanged();
       res.once("close", screenChanged);
-      res.once("close", () => void liveUi.pause());
-      await liveUi.pause();
+      const release = await liveUi.pause();
+      if (res.destroyed) return release();
+      res.once("close", release);
       return agentDevice.forward(req, res);
     }
     const handler = routes[`${req.method} ${path}`];
@@ -743,7 +749,9 @@ const server = createServer(async (req, res) => {
     }
     send(200, result);
   } catch (error) {
+    if (res.destroyed) return;
     send(error.status ?? 500, { error: error.status ? error.message : "Phone operation failed.", errorCode: error.code ?? "runner_error",
+      ...(error.owner === "agent-device" ? { owner: error.owner } : {}), ...(error.timings ? { timings: error.timings } : {}),
       ...(error.ran !== undefined ? { ran: error.ran } : {}), ...(error.replayed ? { replayed: true } : {}),
       ...(error.reason ? { reason: error.reason } : {}), ...(error.active ? { active: error.active } : {}) });
   }

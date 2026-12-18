@@ -30,11 +30,11 @@ export function ScreenElements({ id, staleRef, onTap }: {
     {elements.map((element, index) => <button key={`${index}:${element.label}`} type="button" className={s.element}
       style={{ left: `${element.left}%`, top: `${element.top}%`, width: `${element.width}%`, height: `${element.height}%` }}
       aria-pressed={element.pressed} aria-disabled={busy || element.disabled || undefined}
-      onPointerDown={event => { if (busy) event.stopPropagation(); }}
+      onPointerDown={event => { if (busy || element.disabled) event.stopPropagation(); }}
       // These keys belong to the button. The stage sends every other key to the phone.
       onKeyDown={event => { if (["Enter", " ", "Tab"].includes(event.key)) event.stopPropagation(); }}
       onClick={event => {
-        if (event.detail === 0 && !busy) onTap((element.left + element.width / 2) / 100, (element.top + element.height / 2) / 100);
+        if (event.detail === 0 && !busy && !element.disabled) onTap((element.left + element.width / 2) / 100, (element.top + element.height / 2) / 100);
       }}>{element.label}</button>)}
   </div>;
 }

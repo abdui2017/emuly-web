@@ -111,7 +111,12 @@ Emuly calls still need the `EMULY_KEY` header. The proxy token is a different se
 5. **Screenshots and video** go to the agent scratchpad or a temporary folder, never to the
    user's repository. Read them as images to check what the screen shows.
 
-6. **Finish cleanly** with `agent-device close`, then `agent-device disconnect`.
+6. **Use one screen reader at a time.** After the first Android snapshot, keep using
+   `agent-device snapshot -i` for this session. If Emuly returns `reason: "busy"`,
+   do not repeatedly call `/ui`. To switch back, run `agent-device close` in your own
+   session and request a fresh `/ui` tree. Never close another user's session. If you
+   don't own the session, use `GET /v1/phones/<id>/screenshot`. Discard old tap points
+   whenever a read fails. When finished, run `agent-device close`, then `agent-device disconnect`.
 
 7. **Errors:**
 

@@ -11,10 +11,10 @@
 //    leaves UiAutomation, and a tool that we do not know about (a direct adb connection) can use it;
 //  - when such a tool holds it longer than BUSY_MS, the page gets no elements for PAUSE_MS;
 //  - hold(work) closes it before TalkBack steps, `am instrument` and `uiautomator`;
-//  - pause() gives agent-device the connection for PAUSE_MS after its last call;
+//  - pause() yields to agent-device until its command and snapshot helper finish;
 //  - it does not open when an accessibility service is on.
 import { createHash } from "node:crypto";
-import { UiError, parseUi, wakeWeb, webAsleep, webEmpty } from "./ui-tree.mjs";
+import { UiError, parseUi, uiRemaining, wakeWeb, webAsleep, webEmpty } from "./ui-tree.mjs";
 
 const IDLE_CLOSE_MS = 15_000;
 const PAUSE_MS = 15_000;
@@ -55,7 +55,7 @@ const WEB_RETRY_MS = 10_000;
 const WEB_RESTART_MS = 7_000;
 /** A page that is really empty looks the same, so stop after this many. */
 const WEB_RESTARTS = 3;
-/** Longest wait for a change. The phone link gives the runner 20 s. */
+/** Longest wait for a change. The request deadline can shorten this wait. */
 const WAIT_MAX_MS = 8_000;
 /** A wait up to this long follows an input, so it reads fast. */
 const AFTER_INPUT_MS = 2_000;
@@ -66,13 +66,13 @@ const SNAP_STILL_MS = 500;
 const SNAP_INPUT_MS = 1_000;
 /** Send a screen that never stops after this long. */
 const SNAP_MOVING_MS = 3_000;
-/** The longest snapshot: Chrome's web page can need two restarts. The phone link gives the runner 20 s. */
+/** The longest snapshot: Chrome's web page can need two restarts. The request deadline also covers fallback. */
 const SNAP_MAX_MS = 14_000;
 
 /** An adb call that needs UiAutomation, or that changes accessibility services. */
 export const usesUiAutomation = args => args.some(arg => /\b(uiautomator|am instrument|instrument)\b|accessibility/.test(String(arg)));
 
-const busy = () => new UiError(503, "ui_unavailable", "Another tool uses UiAutomation now.", "busy");
+const busy = () => new UiError(503, "ui_unavailable", "Another tool is reading Android's UI. Use a screenshot until it releases UiAutomation, then request a fresh tree.", "busy");
 
 /** A short name for one screen. The page sends it back to ask for the next, different screen. */
 const versionOf = tree => createHash("sha256").update(JSON.stringify([tree.package, tree.rotation, tree.width, tree.height, tree.nodes])).digest("hex").slice(0, 16);
@@ -87,6 +87,28 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
   let session, opening, idle, holds = 0, pausedUntil = 0, failedUntil = 0, failedFor = FAILED_MS, busyAt = -Infinity, checkedAt = 0, turn = 0, current, currentAt = 0, readAt = 0, gap = SLOW_MS, webGoneAt = 0, webWoken = false, webEmptyAt = 0, webRestartAt = -Infinity, webRestarts = 0;
 
   const restarting = () => now() - webRestartAt < WEB_RESTART_MS;
+  let proxyCalls = 0, checkHelper = true, interrupt = new AbortController();
+
+  async function available() {
+    uiRemaining();
+    if (proxyCalls) throw busy();
+    if (!checkHelper) return;
+    // A snapshot owns UiAutomation beyond the HTTP request. A proxy connection
+    // or an open app alone does not. Do not stop another session's helper.
+    let pid;
+    try { pid = await adb(["shell", "pidof com.callstack.agentdevice.snapshothelper || true"], { timeout: 1000 }); }
+    catch {
+      uiRemaining();
+      throw new UiError(503, "ui_unavailable", "Android did not report whether agent-device is active.", "helper_check");
+    }
+    uiRemaining();
+    if (/^\d/.test(String(pid).trim())) {
+      throw Object.assign(busy(), { owner: "agent-device",
+        message: "agent-device is reading this phone. Use agent-device snapshot -i in your session, or run agent-device close there before retrying /ui. Otherwise use a screenshot." });
+    }
+    if (proxyCalls) throw busy();
+    checkHelper = false;
+  }
 
   /** Can the screen differ from the last read? Yes when a video frame came since then, or soon after a change. */
   const active = () => { const video = videoAt(); return video === undefined || video >= readAt || now() - currentAt < ACTIVE_MS || restarting(); };
@@ -111,17 +133,20 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
   }
 
   async function connected() {
+    uiRemaining();
+    if (proxyCalls || checkHelper) throw busy();
     if (session?.closed) { // Another tool took the connection.
       session = undefined;
       pausedUntil = Math.max(pausedUntil, now() + PAUSE_MS);
     }
     const deadline = now() + HOLD_WAIT_MS;
-    while (holds && now() < deadline) await sleep(50);
-    if (holds || now() < pausedUntil) throw busy();
+    while (holds && now() < deadline) { uiRemaining(); await sleep(50); }
+    if (proxyCalls || checkHelper || holds || now() < pausedUntil) throw busy();
     if (session) return session;
     opening ??= open().then(value => { session = value; }, error => { throw Object.assign(error, { start: true }); }).finally(() => { opening = undefined; });
     await opening;
-    if (holds || now() < pausedUntil) return connected();
+    uiRemaining();
+    if (proxyCalls || checkHelper || holds || now() < pausedUntil) return connected();
     return session;
   }
 
@@ -159,6 +184,7 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
     const reader = await connected();
     readAt = now();
     const { width, height, xml } = await reader.read();
+    uiRemaining();
     if (await webMissing(xml)) return null;
     const tree = parseUi(xml, options);
     if (!tree) throw new Error("No UI tree");
@@ -174,6 +200,7 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
   }
 
   async function slow() {
+    await available();
     const tree = await hold(() => dump());
     return { ...tree, version: versionOf(tree), slow: true };
   }
@@ -184,6 +211,7 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
    * @param {{ seen?: string, waitMs?: number }} options
    */
   async function read({ seen, waitMs = 0 } = {}) {
+    await available();
     if (now() < failedUntil) return slow();
     const mine = ++turn, end = now() + Math.min(WAIT_MAX_MS, Math.max(0, waitMs)), long = waitMs > AFTER_INPUT_MS;
     clearTimeout(idle);
@@ -193,12 +221,15 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
     let last, checked = false, same = 0, changed = 0, failing = 0, busySince = 0, noWeb = false;
     try {
       for (;;) {
+        uiRemaining();
         if (checked && long && current === seen && !failing && !busySince && !noWeb) {
           const from = now() + gap;
           let frame = videoAt(), frameAt = now(), fresh = false;
           gap = restarting() ? SLOW_MS : Math.min(SLOW_MAX_MS, gap * 2);
           const wait = () => current === seen && !fresh && (now() < from || !active());
           while (wait() && mine === turn && now() < end) {
+            uiRemaining();
+            if (proxyCalls || checkHelper) throw busy();
             await sleep(FAST_MS);
             if (videoAt() === frame) continue;
             fresh = now() - frameAt >= QUIET_MS;
@@ -251,6 +282,7 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
    */
   async function snapshot({ all = false } = {}) {
     const started = now();
+    await available();
     let last, version, same = 0, tries = 0, failing = 0;
     const answer = () => ({ ...last, tries, ms: now() - started });
     if (started >= failedUntil) {
@@ -258,14 +290,16 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
       checkedAt = 0;
       try {
         while (now() - started < SNAP_MAX_MS) {
+          uiRemaining();
           tries++;
           let tree;
           try { tree = await look({ all, keys: false }); failing = 0; failedFor = FAILED_MS; }
           catch (error) {
             if (error?.start) failed();
             failing ||= now();
-            // Also when another tool holds UiAutomation: the dump below tries again, and says why it fails.
-            if (error instanceof UiError || error?.start || now() - failing > (error?.busy ? BUSY_MS : FAIL_MS)) break;
+            if (error instanceof UiError && error.reason !== "accessibility") throw error;
+            if (error?.busy && now() - failing >= BUSY_MS) throw busy();
+            if (error instanceof UiError || error?.start || now() - failing > FAIL_MS) break;
             await sleep(error?.busy ? BUSY_RETRY_MS : FAST_MS);
             continue;
           }
@@ -282,6 +316,7 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
         if (last) return answer();
       } finally { closeLater(); }
     }
+    await available();
     return hold(() => dump({ all }));
   }
 
@@ -300,6 +335,14 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
   }
 
   return { read, snapshot, hold, close,
-    /** agent-device needs the connection too. Its call must wait for this promise. */
-    async pause() { pausedUntil = now() + PAUSE_MS; if (session || opening) await close(); } };
+    get interrupt() { return interrupt.signal; },
+    /** Yield before forwarding. The caller releases its hold when the response closes. */
+    async pause() {
+      proxyCalls++;
+      interrupt.abort(busy());
+      interrupt = new AbortController();
+      try { await close(); }
+      catch (error) { proxyCalls--; throw error; }
+      return () => { proxyCalls--; checkHelper = true; };
+    } };
 }

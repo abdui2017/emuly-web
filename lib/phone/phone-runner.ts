@@ -1,3 +1,4 @@
+import { type UiRead } from "./ui-read.ts";
 import "server-only";
 import { asyncDb } from "../data/async-db.ts";
 import { viewerSource } from "../auth/viewer-store.ts";
@@ -41,10 +42,10 @@ async function codespaceFor(userId: number, id: string, { need, sessionId }: { n
  * known: the codespace of a phone row the caller just read for this user and checked as ready.
  * Then the helper does not read the same row again (one Turso trip less per agent command).
  */
-export async function runnerRequest(userId: number, id: string, path: RunnerPath, body?: Record<string, unknown>, query?: Record<string, string>, known?: string) {
-  if (known) return links().request({ userId, id, codespaceName: known }, path, body, query);
+export async function runnerRequest(userId: number, id: string, path: RunnerPath, body?: Record<string, unknown>, query?: Record<string, string>, known?: string, read?: UiRead) {
+  if (known) return links().request({ userId, id, codespaceName: known }, path, body, query, read);
   const codespaceName = await codespaceFor(userId, id, { need: "active" });
-  return links().request({ userId, id, codespaceName }, path, body, query);
+  return links().request({ userId, id, codespaceName }, path, body, query, read);
 }
 /**
  * Closes a user's direct (port 8791) streams on every running phone. Best effort: a phone that

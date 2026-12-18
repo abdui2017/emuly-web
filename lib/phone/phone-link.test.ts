@@ -2,9 +2,35 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { uiRead } from "./ui-read.ts";
 import { createEmulyLinks } from "./phone-link.ts";
 
 const phone = { userId: 1, id: "phone-aaaa", codespaceName: "owned-space" };
+
+test("cancelling a UI read while connecting leaves the shared connection usable", async () => {
+  let release!: (value: string) => void, opens = 0, requests = 0;
+  const pending = new Promise<string>(resolve => { release = resolve; });
+  const links = createEmulyLinks({ token: async () => pending,
+    tunnel: async () => { throw new Error("unexpected tunnel"); },
+    fetch: async (url, init) => {
+      if (String(url).endsWith("/health")) { opens++; return Response.json({ ok: true }); }
+      requests++;
+      const ms = Number(new Headers(init?.headers).get("x-emuly-ui-budget-ms"));
+      assert.ok(ms > 0 && ms <= 14_500);
+      return Response.json({ reason: "busy" }, { status: 503 });
+    } });
+  try {
+    const client = new AbortController();
+    const first = links.request(phone, "/ui", undefined, undefined, uiRead(client.signal));
+    const second = links.request(phone, "/ui", undefined, undefined, uiRead(new AbortController().signal));
+    client.abort();
+    await assert.rejects(first, { name: "AbortError" });
+    release("synthetic");
+    assert.equal((await second).status, 503);
+    assert.equal(opens, 1);
+    assert.equal(requests, 1);
+  } finally { links.close(phone); }
+});
 
 test("Apps transports binary chunks unchanged through forwarding and bridge, preserving conflicts without replay", async () => {
   for (const forwarded of [true, false]) {
