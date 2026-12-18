@@ -11,7 +11,7 @@ export const PRICING: Article = {
   keywords: ["Emuly pricing", "Emuly price", "is Emuly free", "free Android emulator online pricing", "Emuly cost"],
   sections: [
     { id: "what-you-pay", title: "What you pay", blocks: [
-      { table: { head: ["", "Cost"], rows: [
+      { table: { head: ["Service", "Cost"], rows: [
         ["Emuly", "Free. No plans, no card. Limits come from GitHub: your Codespaces hours and storage are shared across your whole account, and your plan caps how many codespaces run at once"],
         ["GitHub Free", "About 30 hours of phone time a month, included"],
         ["GitHub Pro", "About 45 hours of phone time a month, included"],
