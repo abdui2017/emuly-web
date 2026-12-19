@@ -17,7 +17,7 @@ export const CODESPACES: Article = {
         ["Image", "`system-images;android-36;google_apis;x86_64` (Android 16)"],
         ["Mode", "Headless: no window. You see the screen through scrcpy or a video stream."],
         ["Cold boot", "About 1 minute after the first setup"],
-        ["Cost", "Free within the Codespaces hours of your GitHub plan"],
+        ["Cost", "Free within the [Codespaces hours](/pricing) of your GitHub plan"],
       ] },
     ] },
     { id: "machine", title: "1. Pick the machine and check KVM", blocks: [

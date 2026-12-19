@@ -90,7 +90,7 @@ export const AI_AGENTS: Article = {
       { p: "See the [full comparison of free cloud emulators](/compare)." },
     ] },
     { id: "limits", title: "Limits", blocks: [
-      { p: "Emuly runs Android only. It has no iOS and no real phones. A cold boot takes about 2 minutes. Running phones share your Codespaces hours, and Emuly stops an idle phone after the time you set, from 1 minute to 24 hours." },
+      { p: "Emuly runs Android only. It has no iOS and no real phones. A cold boot takes about 2 minutes. Running phones share your [Codespaces hours](/pricing), and Emuly stops an idle phone after the time you set, from 1 minute to 24 hours." },
     ] },
   ],
   related: [

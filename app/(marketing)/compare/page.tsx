@@ -85,7 +85,7 @@ export default function ComparePage() {
         </div>
 
         <h2 id="why-free">Why Emuly is free</h2>
-        <p>Emuly does not host the phone. The emulator runs in a GitHub Codespace on your own account. GitHub includes Codespaces hours in every plan: about 30 hours a month on GitHub Free and about 45 hours on GitHub Pro, on a 4-core machine.</p>
+        <p>Emuly does not host the phone. The emulator runs in a GitHub Codespace on your own account. GitHub includes <Link href="/pricing">Codespaces hours</Link> in every plan: about 30 hours a month on GitHub Free and about 45 hours on GitHub Pro, on a 4-core machine.</p>
         <p>Emuly only starts the codespace and streams the screen to your browser. Emuly never bills you. If you use up the hours, GitHub stops the codespace until next month. The code is open source under the MIT license.</p>
 
 
