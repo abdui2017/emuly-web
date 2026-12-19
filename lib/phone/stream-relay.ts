@@ -1,3 +1,6 @@
+// Future: @vercel/functions 3.11.0 added unstable_getAffinityId() and unstable_getAffinityHeaders().
+// They can route related requests to the same function instance, so relays could share in-memory
+// state. Adopt them when Vercel marks them stable; the unstable_ APIs may change without notice.
 import { upgradeWebSocket } from "@vercel/functions";
 import { WebSocket } from "ws";
 import type { RawData } from "ws";
