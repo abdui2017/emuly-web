@@ -23,6 +23,29 @@ export type ChangelogEntry = {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    date: "2026-12-19", version: "2.3",
+    title: "Browser agents can sign in and tap every button",
+    tags: ["Agents", "Speed"],
+    summary: "Agents that only have a browser can now sign in with a code and use the phone screen.",
+    highlights: [
+      ["Code sign-in", "agents that can only use a browser sign in at /device/start with a short code that you approve"],
+      ["A button for each element", "browser agents get a labelled button for each item on the phone screen"],
+      ["Faster screen reads", "the API uses a new fast reader and leaves out items behind the keyboard"],
+      ["Faster phone page", "the video starts before the side panels load, and it stays if a panel fails"],
+    ],
+    features: [
+      "Agents can delete a phone that failed to start without your approval",
+      "Each failed APK install gives a clear next step. A web page link fails as web_page",
+      "When the agent reaches the two-install limit, it checks its installs on other phones",
+    ],
+    fixes: [
+      "A touch that is cut off no longer leaves a finger down",
+      "Buttons on web pages in Chrome come back when Chrome turns them off",
+      "Switches with no name use the title of their row as their label",
+      "Links no longer go stale after a delayed update or a runner restart",
+    ],
+  },
+  {
     date: "2026-12-13", version: "2.2",
     title: "Big APKs go straight to the phone",
     tags: ["Agents", "CLI"],
