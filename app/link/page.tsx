@@ -6,7 +6,8 @@ import { Topbar } from "@/components/shell/topbar";
 import { HeroPhone } from "@/components/marketing/hero-phone";
 import { getUser } from "@/lib/auth/auth";
 import { asyncDb } from "@/lib/data/async-db";
-import { getDeviceRequest, type DeviceRequest, type DeviceRequestStatus } from "@/lib/data/agents";
+import type { DeviceRequest, DeviceRequestStatus } from "@/lib/data/agents";
+import { DEVICE_LIMIT_MESSAGE, lookUpDeviceRequest } from "@/lib/auth/device-approval";
 import { chosenPlan } from "@/lib/data/settings";
 import { DeviceActions } from "@/components/link/device-actions";
 import { timeAgo, utcLabel } from "@/lib/shared/relative-time";
@@ -28,7 +29,8 @@ async function LinkContent({ searchParams }: Props) {
   const returnTo = raw ? `/link?code=${encodeURIComponent(raw)}` : "/link";
   const user = await getUser();
   if (!user) redirect(`/login?next=${encodeURIComponent(returnTo)}`);
-  const request = raw ? await getDeviceRequest(asyncDb(), raw) : null;
+  const found = raw ? await lookUpDeviceRequest(asyncDb(), user.id, raw) : null;
+  const request = found === "limited" ? null : found;
   // A new user chooses a GitHub plan before approving, so phone hours are right from the start.
   if (request?.status === "pending" && !(await chosenPlan(asyncDb(), user.id))) {
     redirect(`/app/welcome?next=${encodeURIComponent(returnTo)}`);
@@ -40,7 +42,8 @@ async function LinkContent({ searchParams }: Props) {
         <section className={s.text} aria-labelledby="link-title">
           {request
             ? <DeviceState request={request} login={user.login} />
-            : <CodeEntry value={raw} invalid={Boolean(raw)} />}
+            : <CodeEntry value={raw} error={found === "limited" ? DEVICE_LIMIT_MESSAGE
+              : raw ? "That code does not match a sign-in request." : undefined} />}
         </section>
         <div className={s.device}><HeroPhone /></div>
       </main>
@@ -103,7 +106,7 @@ function DeviceState({ request, login }: { request: DeviceRequest; login: string
   </>;
 }
 
-function CodeEntry({ value, invalid }: { value?: string; invalid: boolean }) {
+function CodeEntry({ value, error }: { value?: string; error?: string }) {
   return <>
     <p className={s.eyebrow}>Agent sign-in</p>
     <h1 id="link-title" className={s.title}>Enter your code</h1>
@@ -112,9 +115,9 @@ function CodeEntry({ value, invalid }: { value?: string; invalid: boolean }) {
       <label className={s.srOnly} htmlFor="code">Sign-in code</label>
       <input className={s.input} id="code" name="code" defaultValue={value ?? ""} placeholder="ABCD-2345"
         autoComplete="one-time-code" autoCapitalize="characters" spellCheck={false} maxLength={12} autoFocus
-        aria-invalid={invalid || undefined} aria-describedby={invalid ? "code-error" : undefined} />
+        aria-invalid={error ? true : undefined} aria-describedby={error ? "code-error" : undefined} />
       <button type="submit" className={s.primary}>Continue</button>
     </form>
-    {invalid && <p id="code-error" className={s.error} role="alert">That code does not match a sign-in request.</p>}
+    {error && <p id="code-error" className={s.error} role="alert">{error}</p>}
   </>;
 }

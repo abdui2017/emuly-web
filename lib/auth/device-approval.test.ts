@@ -4,7 +4,7 @@ import { createClient } from "../data/async-database.ts";
 import { migrateHosted } from "../data/hosted-migrations.ts";
 import { createDeviceCode } from "../data/agents.ts";
 import { AGENT_DEVICE_MESSAGE } from "./scope.ts";
-import { approveDeviceRequest, denyDeviceRequest } from "./device-approval.ts";
+import { approveDeviceRequest, denyDeviceRequest, DEVICE_LIMIT_MESSAGE, lookUpDeviceRequest } from "./device-approval.ts";
 
 const NOW = Date.parse("2026-06-01T00:00:00Z");
 
@@ -41,3 +41,40 @@ for (const [name, act, done] of [
     }
   });
 }
+
+test("one user gets ten code checks a minute across the page, approve and deny; other users are not affected", async () => {
+  const client = await fixture();
+  try {
+    const { userCode } = await createDeviceCode(client, NOW);
+    const user = { id: 1, authKind: "session" } as const;
+    // Eight parallel wrong lookups, one wrong approve and one wrong deny use up the ten checks.
+    const wrong = userCode === "AAAA-2222" ? "BBBB-3333" : "AAAA-2222";
+    const lookups = await Promise.all(Array.from({ length: 8 }, () => lookUpDeviceRequest(client, 1, wrong, NOW)));
+    assert.ok(lookups.every(result => result === null));
+    for (const act of [approveDeviceRequest, denyDeviceRequest])
+      assert.notEqual((await act(client, user, wrong, NOW)).message, DEVICE_LIMIT_MESSAGE);
+
+    // Now even the right code is refused, and the request does not change.
+    const limited = { ok: false, message: DEVICE_LIMIT_MESSAGE };
+    assert.deepEqual(await approveDeviceRequest(client, user, userCode, NOW + 59_999), limited);
+    assert.deepEqual(await denyDeviceRequest(client, user, userCode, NOW + 59_999), limited);
+    assert.equal(await lookUpDeviceRequest(client, 1, userCode, NOW + 59_999), "limited");
+    assert.equal((await rows(client))[0]!.status, "pending");
+
+    const other = await lookUpDeviceRequest(client, 2, userCode, NOW + 59_999);
+    assert.ok(other && other !== "limited" && other.status === "pending");
+    assert.equal((await approveDeviceRequest(client, user, userCode, NOW + 60_000)).ok, true);
+  } finally {
+    client.close();
+  }
+});
+
+test("parallel code checks cannot pass the limit", async () => {
+  const client = await fixture();
+  try {
+    const results = await Promise.all(Array.from({ length: 30 }, () => lookUpDeviceRequest(client, 1, "AAAA-2222", NOW)));
+    assert.equal(results.filter(result => result !== "limited").length, 10);
+  } finally {
+    client.close();
+  }
+});

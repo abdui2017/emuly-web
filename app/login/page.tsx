@@ -20,6 +20,7 @@ import s from "../../components/console.module.css";
 /** Search results show this line. Agents and tools read it before the page, so it names device sign-in in plain,
     docs-style words. Link previews keep the site-wide Open Graph text from the root layout. */
 export const metadata: Metadata = {
+  title: "Sign in to Emuly",
   description: "Sign in to Emuly with GitHub. Scripts and AI agents can use device sign-in instead: "
     + "POST /v1/agent/device, or get a code at /device/start. See /llms.txt.",
 };
