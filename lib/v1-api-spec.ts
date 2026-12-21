@@ -188,10 +188,17 @@ export const V1_API_SPEC: readonly RouteSpec[] = [
   // Recording.
   { method: "POST", path: "/v1/phones/{id}/recording/{start|stop|mark|discard}", auth: "key", summary: "Start, stop, add a note to, or throw away a screen recording.",
     body: [{ name: "max_s", type: "integer", note: "start: 1 to 1800, default 600." },
+      { name: "timeline", type: "boolean", note: "start: capture a sampled UI timeline. Default false." },
+      { name: "id", type: "string", note: "stop or discard only this recording UUID." },
       { name: "quality", type: "string", values: ["native"], note: "start: record at the real screen size." },
       { name: "text", type: "string", note: "mark: 1 to 500 characters." }],
-    example: { max_s: 120 }, errors: ["no_recording"], docs: SHOTS },
-  { method: "GET", path: "/v1/phones/{id}/recording/{status|file|grid|notes}", auth: "key", summary: "Recording state, the MP4 file, a frame grid image, or the notes. notes?format=srt gives SRT subtitles of what TalkBack spoke.", docs: SHOTS },
+    example: { max_s: 120, timeline: true }, errors: ["no_recording"], docs: SHOTS },
+  { method: "GET", path: "/v1/phones/{id}/recording/{status|file|grid|notes|timeline|frame}", auth: "key", summary: "Recording state, MP4, grid, notes, timeline pages (after, limit) or JPEG frame (event or t_s). Pin reads with id. notes?format=srt gives SRT subtitles of what TalkBack spoke.",
+    query: [{ name: "id", type: "string", note: "Recording UUID for timeline or frame." },
+      { name: "after", type: "integer", note: "timeline: exclusive event cursor." },
+      { name: "limit", type: "integer", note: "timeline: 1 to 100, default 50." },
+      { name: "event", type: "integer", note: "frame: event sequence instead of t_s." },
+      { name: "t_s", type: "number", note: "frame: video time in seconds instead of event." }], docs: SHOTS },
 
   // Apps.
   { method: "GET", path: "/v1/phones/{id}/apps", auth: "key", summary: "Installed apps with packageId and label.", docs: APPS },

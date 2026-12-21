@@ -256,8 +256,32 @@ cancel one only if you started it or the user agrees. Then send the install agai
 ## recording_busy
 A recording runs. Read it (`fix`). Stop it only if you started it. Do not stop the user's recording.
 
+## recording_changed
+The recording ID changed. Stop paging and report that the original evidence is unavailable.
+
 ## recording_failed
-The recording failed. Read `message`. Discard it, then start a new one.
+The video failed. Check for a surviving timeline before considering a new recording.
+
+## recording_uncertain
+Check recording/status and compare the ID. Repeating start could erase the original.
+
+## timeline_unavailable
+Use the MP4 or grid. Request timeline capture when starting a future recording.
+
+## event_out_of_range
+Select a sequence number from the pinned timeline.
+
+## frame_out_of_range
+Use a time from zero through duration_ms divided by 1000, or supply an event instead.
+
+## frame_busy
+Another frame is being extracted. Retry the same pinned read after retry_after seconds.
+
+## frame_timeout
+Retry the same pinned frame once. If decoding times out again, download the MP4.
+
+## frame_unavailable
+The decoder could not extract a frame. Use the MP4.
 
 ## redirect_limit
 The download has more than 5 redirects. Use the final, direct file link.

@@ -300,3 +300,18 @@ test("snapshot: it waits while Chrome's empty web page is turned off and on, and
   assert.ok(empty.state.now - before < 1000, `took ${empty.state.now - before} ms`);
   await empty.live.close();
 });
+
+test("recording samples yield to TalkBack, agent-device and foreground holds without dumping", async () => {
+  const { live, state } = phone(() => "Sign in");
+  state.services = "com.google.android.marvin.talkback";
+  await assert.rejects(live.sample());
+  state.services = "null";
+  const release = await live.pause();
+  await assert.rejects(live.sample());
+  release();
+  await live.hold(() => assert.rejects(live.sample()));
+  assert.equal(state.opened, 0);
+  assert.equal(state.dumps, 0);
+  assert.equal(text(await live.sample()), "Sign in");
+  await live.close();
+});

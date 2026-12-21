@@ -3,8 +3,9 @@
 // (`pnpm emuly up`) and as the container command (`node bin/emuly.mjs up --prod --no-browser`).
 // All interactive child output is inherited, so the user sees gh's device-flow code and the
 // server log. Checks run with piped output so their stderr can be shown on failure.
+import { parseArgs } from "node:util";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { connect, createServer as createNetServer, isIP } from "node:net";
 import { lookup as dnsLookup } from "node:dns";
 import { createHash, randomUUID } from "node:crypto";
@@ -365,10 +366,19 @@ function emulyBase() {
 async function emulyFetch(path, init) {
   const response = await fetch(`${emulyBase()}${path}`, { ...init, signal: AbortSignal.timeout(init.timeoutMs ?? 120_000),
     headers: { authorization: `Bearer ${emulyKey()}`, "x-emuly-client": cliClient(), ...init.headers } });
-  let value = {};
-  try { value = await response.json(); } catch {}
+  if (response.ok && init.jpeg) {
+    if (response.headers.get("content-type")?.split(";")[0] !== "image/jpeg") throw new Error("Expected a JPEG frame.");
+    return Buffer.from(await response.arrayBuffer());
+  }
+  let value;
+  try { value = await response.json(); }
+  catch {
+    if (init.recording) throw new Error(`Emuly returned HTTP ${response.status} without JSON.`);
+    value = {};
+  }
   if (!response.ok) {
     // The API names the next step in `fix` (lib/agent-help.ts). People and agents read it on stderr.
+    if (init.recording && typeof value.next_action === "string") console.error(value.next_action);
     const fix = value?.fix;
     if (fix && typeof fix.method === "string" && typeof fix.path === "string") console.error(`emuly: next: ${fix.method} ${fix.path}`);
     throw Object.assign(new Error(value.message ?? value.error ?? `Emuly returned ${response.status}.`), { status: response.status, body: value });
@@ -1171,6 +1181,62 @@ async function apiIndex(args) {
   emit(await api("GET", route ? `/v1?route=${encodeURIComponent(route)}` : "/v1"));
 }
 
+function recordingLine(row) {
+  const { seq, t_s, kind, after } = row;
+  const context = after ? "After #" + after : kind;
+  const evidence = kind === "action" ? [row.action, row.target] : kind === "screen" ? row.labels :
+    kind === "gap" ? [row.reason] : [
+      ...(row.removed ?? []).map(label => "- " + label),
+      ...(row.added ?? []).map(label => "+ " + label),
+      ...(row.updated ?? []).map(item => item.label + " " + item.field + "=" + item.value),
+    ];
+  const text = [...evidence, row.omitted ? row.omitted + " omitted" : ""].filter(Boolean).join(" · ");
+  return `#${seq}  ${Number(t_s).toFixed(3)}  ${context}  ${text}`.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "");
+}
+
+async function recording(args) {
+  const [phone, action, ...flags] = args;
+  const options = { start: ["timeline","quality","max-s"], status: [], stop: ["id"], discard: ["id"],
+    timeline: ["id","after","limit"], frame: ["id","event","t-s","out","force"] };
+  if (!phone || !Object.hasOwn(options, action)) throw new Error("Usage: emuly recording <phone> start|status|stop|timeline|frame|discard");
+  const { values } = parseArgs({ args: flags, options: Object.fromEntries([...options[action], "json"].map(name =>
+    [name, { type: ["timeline","force","json"].includes(name) ? "boolean" : "string" }])) });
+  const { out, force, json, ...params } = values;
+  if (params["max-s"] !== undefined && !/^\d+$/.test(params["max-s"])) throw new Error("Use --max-s 1 to 1800.");
+  const body = Object.fromEntries(Object.entries(params).map(([key, value]) =>
+    [key.replace("-", "_"), key === "max-s" ? Number(value) : value]));
+  const path = `/v1/phones/${encodeURIComponent(phone)}/recording/${action}`;
+  const jpeg = action === "frame";
+  if (jpeg && (!out || json)) throw new Error("Use --out file.jpg or --out - for a JPEG.");
+  const post = ["start","stop","discard"].includes(action);
+  const query = new URLSearchParams(body);
+  const value = await emulyFetch(post || !query.size ? path : path + "?" + query, {
+    recording: true, jpeg, method: post ? "POST" : "GET", ...(post ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}) });
+  if (jpeg) {
+    if (out === "-") return process.stdout.write(value);
+    const temp = join(dirname(out), ".emuly-" + randomUUID());
+    writeFileSync(temp, value, { flag: "wx", mode: 0o600 });
+    try {
+      if (force) renameSync(temp, out);
+      else linkSync(temp, out);
+    } finally { rmSync(temp, { force: true }); }
+    return;
+  }
+  if (json) return emit(value);
+  const page = action === "timeline" ? value : value.timeline;
+  const duration = Number.isFinite(value.duration_ms) ? (value.duration_ms / 1000).toFixed(2) + " s" : "";
+  console.log([value.state, duration, value.id, page?.mode, page?.coverage, page && page.event_count + " events"].filter(Boolean).join(" · ") || "No timeline available");
+  if (!page && (params.timeline || action === "stop")) console.log("No timeline available.");
+  for (const event of page?.events ?? []) console.log(recordingLine(event));
+  if (value.next_action) console.log(value.next_action);
+  if (value.next_request) {
+    const url = new URL(value.next_request.path, "https://emuly.invalid");
+    const flags = [...url.searchParams].map(([key, v]) => "--" + key.replace("_","-") + " " + v);
+    if (url.pathname.endsWith("/frame")) flags.push("--out frame.jpg");
+    console.log(["emuly recording", phone, url.pathname.split("/").at(-1), ...flags].join(" "));
+  }
+}
+
 /** `emuly talkback`: one TalkBack step. Prints what TalkBack said (docs/talkback-plan.md). */
 async function talkback(args) {
   const [phone, action, x, y] = args;
@@ -1544,6 +1610,9 @@ const usage = `Usage: emuly <command>
   unlink  emuly unlink <phone> [port]   Remove one link, or all links of the phone
   links   emuly links <phone>           List the links of the phone as JSON
   api     emuly api ["METHOD /path"]    List every /v1 route, or one route in full
+  recording emuly recording <phone> start [--timeline] | status | stop [--id ID] | discard [--id ID]
+            emuly recording <phone> timeline [--id ID] [--after N] [--limit N] [--json]
+            emuly recording <phone> frame [--id ID] (--event N | --t-s S) --out file.jpg|-
   talkback emuly talkback <phone> <action> [x y | rate]
           One TalkBack step: on, next, previous, activate, scroll_forward, back, focus x y,
           off, status and more. Prints JSON with what TalkBack said.
@@ -1559,12 +1628,12 @@ const usage = `Usage: emuly <command>
   stream  emuly stream <phone> [--quality bot|saver|auto] [--seconds N]
           The live screen as raw H.264 on stdout, read-only. Pipe it to a player or decoder:
           emuly stream <phone> | ffplay -fflags nobuffer -flags low_delay -f h264 -`;
-const commands = { up, login, doctor, install, link, dev, proxy, unlink, links: listLinks, system, cert, create, api: apiIndex, talkback, stream };
+const commands = { up, login, doctor, install, link, dev, proxy, unlink, links: listLinks, system, cert, create, api: apiIndex, recording, talkback, stream };
 const [command, ...args] = process.argv.slice(2);
 // Help is checked over command and args together, so `emuly --help` exits 0 too.
 const wantHelp = [command, ...args].some(a => a === "--help" || a === "-h");
 // The agent commands talk to the Emuly server, so each one also checks for a newer CLI in parallel.
-const AGENT_COMMANDS = new Set(["install", "link", "dev", "proxy", "unlink", "links", "system", "cert", "create", "api", "talkback", "stream"]);
+const AGENT_COMMANDS = new Set(["install", "link", "dev", "proxy", "unlink", "links", "system", "cert", "create", "api", "recording", "talkback", "stream"]);
 if (!command || !Object.hasOwn(commands, command) || wantHelp) {
   console.log(usage);
   // An unknown command can mean this copy is old. The update makes new commands appear on the next run.

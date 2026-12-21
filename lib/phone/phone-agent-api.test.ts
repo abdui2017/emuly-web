@@ -719,3 +719,50 @@ test("talkback checks the action and x, y, passes only checked fields, and maps 
   reply = Response.json({ error: "not found" }, { status: 404 });
   assert.equal((await (await call({ action: "next" })).json()).error, "runner_update_required");
 });
+
+test("timeline pins continuations, enforces ownership and forwards frame evidence", async () => {
+  const id = "31af141c-f7f9-4b2d-a5bf-7a8038b76dc1";
+  const path = "/v1/phones/" + stored.id + "/recording/";
+  const { api } = fixture({ user: async () => ({ id: 7, authKind: "agent" }),
+    recording: async (_, __, action, body) => {
+      assert.equal(body?.id, id);
+      if (action === "stop") return Response.json({ id, timeline: { next_after: 20 } });
+      if (action === "timeline") {
+        assert.equal(body?.after, "20");
+        return Response.json({ id, events: [{ seq: 21, kind: "gap" }] });
+      }
+      return new Response(new Uint8Array([255,216]), { headers: { "Content-Type": "image/jpeg",
+        "X-Frame-Time-Ms": "123", "X-Recording-Id": id, "X-Secret": "CANARY" } });
+    } });
+  const stopped = await (await api.recording(post(path + "stop", { id }), stored.id, "stop")).json();
+  const page = await (await api.recording(get(stopped.next_request.path), stored.id, "timeline")).json();
+  const frame = await api.recording(get(page.next_request.path), stored.id, "frame");
+  assert.equal(frame.headers.get("x-frame-time-ms"), "123");
+  assert.equal(frame.headers.get("x-recording-id"), id);
+  assert.equal(frame.headers.get("x-secret"), null);
+  assert.match(frame.headers.get("cache-control")!, /no-store/);
+  assert.equal((await api.recording(get(path + "frame?event=1&event=2"), stored.id, "frame")).status, 400);
+  assert.equal((await api.recording(get(path + "timeline"), "other", "timeline")).status, 404);
+  assert.equal((await api.recording(post(path + "discard", { id: "../" }), stored.id, "discard")).status, 400);
+});
+
+test("recording errors distinguish stale IDs, old runners and retryable pinned reads", async () => {
+  const id = "31af141c-f7f9-4b2d-a5bf-7a8038b76dc1";
+  const path = "/v1/phones/" + stored.id + "/recording/";
+  const { api } = fixture({ user: async () => ({ id: 7, authKind: "agent" }),
+    recording: async (_, __, action) => {
+      if (action === "start") return Response.json({ error: "not found" }, { status: 404 });
+      if (action === "stop") return Response.json({ errorCode: "recording_changed", error: "Replaced" }, { status: 409 });
+      return Response.json({ errorCode: "frame_busy", error: "Busy" }, { status: 429 });
+    } });
+  const old = await api.recording(post(path + "start", { timeline: true }), stored.id, "start");
+  assert.equal((await old.json()).error, "runner_update_required");
+  const stale = await api.recording(post(path + "stop", { id }), stored.id, "stop");
+  assert.equal((await stale.json()).retryable, false);
+  const frame = await api.recording(get(path + "frame?id=" + id + "&event=1"), stored.id, "frame");
+  assert.equal(frame.status, 429);
+  assert.equal(frame.headers.get("retry-after"), "1");
+  const value = await frame.json();
+  assert.equal(value.retryable, true);
+  assert.equal(value.next_request.path, path + "frame?id=" + id + "&event=1");
+});

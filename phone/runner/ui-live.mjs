@@ -114,7 +114,7 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
   const active = () => { const video = videoAt(); return video === undefined || video >= readAt || now() - currentAt < ACTIVE_MS || restarting(); };
 
   async function close() {
-    clearTimeout(idle);
+    clearTimeout(idle); idle = undefined;
     await opening?.catch(() => {});
     const old = session;
     session = undefined;
@@ -179,15 +179,17 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
   const webRepairing = () => webEmptyAt > 0 && (restarting() || webRestarts < WEB_RESTARTS);
 
   /** One read, or null while Chrome's web page is missing. */
-  async function look(options) {
+  async function look(options, background = false) {
     await check();
     const reader = await connected();
     readAt = now();
     const { width, height, xml } = await reader.read();
     uiRemaining();
-    if (await webMissing(xml)) return null;
+    // Only an explicit foreground request may wake a sleeping web page.
+    if (background ? webAsleep(xml) || webEmpty(xml) : await webMissing(xml)) return null;
     const tree = parseUi(xml, options);
     if (!tree) throw new Error("No UI tree");
+    if (!background && foreground) recent = { ref: new WeakRef(tree), at: now() };
     return { ...tree, width, height };
   }
 
@@ -214,7 +216,7 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
     await available();
     if (now() < failedUntil) return slow();
     const mine = ++turn, end = now() + Math.min(WAIT_MAX_MS, Math.max(0, waitMs)), long = waitMs > AFTER_INPUT_MS;
-    clearTimeout(idle);
+    clearTimeout(idle); idle = undefined;
     if (now() - busyAt < PAUSE_MS) await sleep(ROOM_MS);
     checkedAt = 0;
     if (!long) gap = SLOW_MS;
@@ -286,7 +288,7 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
     let last, version, same = 0, tries = 0, failing = 0;
     const answer = () => ({ ...last, tries, ms: now() - started });
     if (started >= failedUntil) {
-      clearTimeout(idle);
+      clearTimeout(idle); idle = undefined;
       checkedAt = 0;
       try {
         while (now() - started < SNAP_MAX_MS) {
@@ -334,7 +336,26 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
     finally { holds--; }
   }
 
-  return { read, snapshot, hold, close,
+  let foreground = 0, recent;
+  const priority = work => async options => {
+    foreground++;
+    try { return await work(options); }
+    finally { foreground--; }
+  };
+  async function sample() {
+    const cached = recent?.ref.deref();
+    if (cached && !holds && !proxyCalls && now() - recent.at < 120 && inputAt() < recent.at) return cached;
+    if (foreground || holds || proxyCalls || now() < Math.max(pausedUntil, failedUntil, busyAt + PAUSE_MS)) throw busy();
+    await available();
+    if (foreground || holds || proxyCalls) throw busy();
+    try {
+      const tree = await look({ all: false }, true);
+      if (!tree) throw busy();
+      return tree;
+    } finally { if (!foreground && !idle) closeLater(); }
+  }
+
+  return { read: priority(read), snapshot: priority(snapshot), sample, hold, close,
     get interrupt() { return interrupt.signal; },
     /** Yield before forwarding. The caller releases its hold when the response closes. */
     async pause() {

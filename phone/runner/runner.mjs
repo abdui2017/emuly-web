@@ -241,7 +241,12 @@ async function adbRoute(req, ticket, key) {
     if (!directory && isDownload(request.args)) directory = await mkdtemp(join(tmpdir(), "emuly-adb-"));
     const dump = request.args.some(arg => /\buiautomator\b/.test(String(arg)));
     if (dump) adbDumps++;
-    const work = () => keyedAdb(key, request, () => runAdb(request, directory));
+    const work = () => keyedAdb(key, request, async () => {
+      const observed = recorder.observeInput();
+      const result = await runAdb(request, directory);
+      if (result.exit_code === 0) observed(request.args);
+      return result;
+    });
     try { return await (usesUiAutomation(request.args) ? liveUi.hold(work) : work()); }
     finally { if (dump) adbDumps--; if (!isScreencap(request.args)) screenChanged(); }
   } catch (error) {
@@ -488,7 +493,7 @@ const talkback = createTalkback({ adb, adbPath: ADB, espeakApk: join(ROOT, "runn
   keepReading: () => recorder.recording() });
 
 const routes = {
-  "GET /health": async () => ({ ok: true, version: RUNNER_VERSION, key: await runnerKey.fingerprint(), scripts: SCRIPTS_VERSION, capabilities: ["appsInventory", "apkUpload", "urlInstall", "appLaunch", "clipboard", "adbPassthrough", "adbFiles", "unicodeText", "links", "netCheck", "sharedStream", "directStream", "agentStream", "directUpload", "directChunk", "pushEvents", "frameGrid", "screenshotScale", "fileFetch", "uiTree", "egress", "appReset", "systemWrite", "talkback"], play_store: await playStoreImage(), avd: "t", api_level: 36, booted: await booted(), ...await hostInfo.fields(), ...(bootNote ? { boot_note: bootNote } : {}),
+  "GET /health": async () => ({ ok: true, version: RUNNER_VERSION, key: await runnerKey.fingerprint(), scripts: SCRIPTS_VERSION, capabilities: ["appsInventory", "apkUpload", "urlInstall", "appLaunch", "clipboard", "adbPassthrough", "adbFiles", "unicodeText", "links", "netCheck", "sharedStream", "directStream", "agentStream", "directUpload", "directChunk", "pushEvents", "frameGrid", "recordingTimeline", "screenshotScale", "fileFetch", "uiTree", "egress", "appReset", "systemWrite", "talkback"], play_store: await playStoreImage(), avd: "t", api_level: 36, booted: await booted(), ...await hostInfo.fields(), ...(bootNote ? { boot_note: bootNote } : {}),
     busy: { viewers: scrcpy.viewers(), links: links.count(), work: requestsInFlight + lifecycleWork + fetches.active() + (adbBusy ? 1 : 0) + (boot || stopping ? 1 : 0),
       idle_ms: Date.now() - lastRequestAt } }),
 
@@ -591,8 +596,11 @@ const routes = {
 
   // Screen recording (recording.mjs): an MP4 made from the shared video stream, with no second encoder.
   "POST /recording/start": body => recorder.start(body),
-  "POST /recording/stop": () => recorder.stop(),
-  "POST /recording/discard": () => recorder.discard(),
+  "POST /recording/stop": body => recorder.stop(body),
+  "POST /recording/v1/start": body => recorder.start(body),
+  "POST /recording/v1/stop": body => recorder.stop(body),
+  "POST /recording/v1/discard": body => recorder.discard(body),
+  "POST /recording/discard": body => recorder.discard(body),
   "GET /recording": () => recorder.status(),
   "POST /recording/mark": body => recorder.mark(body),
   "GET /recording/notes": () => recorder.notes(),
@@ -695,6 +703,21 @@ const server = createServer(async (req, res) => {
       // Only the /adb reply gets talkback_on (this block). adbKeyed returns an object here, never an array.
       return send(200, talkback.isOn() && result && typeof result === "object" ? { ...result, talkback_on: true } : result);
     }
+    if (req.method === "GET" && (path === "/recording/timeline" || path === "/recording/frame")) {
+      const fields = path.endsWith("/frame") ? ["id","event","t_s"] : ["id","after","limit"];
+      for (const key of url.searchParams.keys()) {
+        if (!fields.includes(key) || url.searchParams.getAll(key).length !== 1)
+          return send(400, { errorCode: "invalid_input", error: "Use each supported parameter once." });
+      }
+      const query = Object.fromEntries(url.searchParams);
+      if (path.endsWith("/timeline")) return send(200, await recorder.timeline(query));
+      const cancel = new AbortController();
+      res.once("close", () => cancel.abort());
+      const { jpeg, time, id } = await recorder.frame(query, cancel.signal);
+      res.writeHead(200, { "content-type": "image/jpeg", "cache-control": "private, no-store",
+        "x-frame-time-ms": String(time), "x-recording-id": id });
+      return res.end(jpeg);
+    }
     // Frame grid: one JPEG of frames at ?fps=, with each frame's time (grid.mjs).
     if (req.method === "GET" && path === "/recording/grid") {
       const options = gridOptions(url.searchParams);
@@ -741,7 +764,12 @@ const server = createServer(async (req, res) => {
     const handler = routes[`${req.method} ${path}`];
     if (!handler) return send(404, { error: "not found" });
     let result;
-    try { result = await handler(req.method === "POST" ? await readBody(req) : {}); }
+    try {
+      const body = req.method === "POST" ? await readBody(req) : {};
+      const observed = ["/tap", "/swipe", "/text", "/key"].includes(path) ? recorder.observeInput() : null;
+      result = await handler(body);
+      if (result?.ok) observed?.(path, body);
+    }
     finally { if (req.method === "POST") screenChanged(); }
     if (result?.png) {
       res.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" });
@@ -751,6 +779,7 @@ const server = createServer(async (req, res) => {
   } catch (error) {
     if (res.destroyed) return;
     send(error.status ?? 500, { error: error.status ? error.message : "Phone operation failed.", errorCode: error.code ?? "runner_error",
+      ...(error.valid_range_s ? { valid_range_s: error.valid_range_s } : {}),
       ...(error.owner === "agent-device" ? { owner: error.owner } : {}), ...(error.timings ? { timings: error.timings } : {}),
       ...(error.ran !== undefined ? { ran: error.ran } : {}), ...(error.replayed ? { replayed: true } : {}),
       ...(error.reason ? { reason: error.reason } : {}), ...(error.active ? { active: error.active } : {}) });
@@ -759,10 +788,10 @@ const server = createServer(async (req, res) => {
 
 // One shared scrcpy session per quality (scrcpy-hub.mjs). EMULY_SHARED_STREAM=0 gives each viewer its own.
 const scrcpy = createHub({ open: quality => openScrcpy({ adb, ADB, SERIAL, ROOT, quality }),
-  share: process.env.EMULY_SHARED_STREAM !== "0", onInput: () => screenChanged() });
+  share: process.env.EMULY_SHARED_STREAM !== "0", onInput: input => { screenChanged(); recorder.control(input); } });
 // Recordings live next to the runner, not in /tmp, so a file survives a runner restart.
 const recorder = createRecorder({ attach: (socket, quality) => scrcpy.attach(socket, quality, { audio: true }), qualities,
-  dir: join(ROOT, "recordings") });
+  sample: () => liveUi.sample(), pictureAt: () => scrcpy.lastChangeAt(), dir: join(ROOT, "recordings") });
 // Finish a recording that a killed runner left without MP4 tables (recording.mjs).
 void recorder.recover();
 // start-runner.sh and a codespace stop send SIGTERM: write the MP4 tables before exit.

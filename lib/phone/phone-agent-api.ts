@@ -30,9 +30,51 @@ import { NOT_HEADING_TO_READY, phoneStage, type PhoneFacts, type PhoneStage } fr
 
 type Identity = { id: number; login?: string; authKind?: "session" | "agent"; agentKeyId?: number };
 type PhoneView = Pick<Phone, "id" | "name" | "state" | "android_state" | "idle_timeout_min"> & Partial<Pick<Phone, "codespace_name" | "last_activity_at" | "android_started_at" | "last_started_at" | "keeping" | "state_detail" | "setup_failed" | "created_at" | "android_ready_at" | "boot_note">> & { device_preset?: string; play_store?: number; location?: string | null; writable_system?: number; writable_system_at?: string | null; image_version?: number | null; disk_free_mb?: number | null; disk_total_mb?: number | null; disk_checked_at?: string | null };
+const RECORDING_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const recordingGet = (phone: string, suffix: string) => ({ method: "GET", path: `/v1/phones/${encodeURIComponent(phone)}/recording/${suffix}` });
+
+function recordingAdvice(phone: string, action: string, value: Record<string, unknown>) {
+  if (action === "start" && value.first_frame_ms === null)
+    return { ...value, next_action: "Check status in one second. Wait up to 20 seconds for video_start_at.", next_request: recordingGet(phone, "status"), retry_after: 1 };
+  if (action !== "stop" && action !== "timeline") return value;
+  const page = (action === "stop" ? value.timeline : value) as Record<string, unknown> | undefined;
+  if (!page || typeof value.id !== "string" || !RECORDING_ID.test(value.id)) return value;
+  const gap = Array.isArray(page.events) && page.events.find(row => row?.kind === "gap" && Number.isSafeInteger(row.seq));
+  if (Number.isSafeInteger(page.next_after) && Number(page.next_after) > 0) return { ...value, next_action: "Read the next page.",
+    next_request: recordingGet(phone, `timeline?id=${value.id}&after=${page.next_after}`) };
+  if (value.state === "failed") return { ...value, next_action: "The video failed. Use only the surviving events." };
+  if (page.coverage === "unavailable") return { ...value, next_action: "Timeline unavailable. Inspect the saved video." };
+  if (gap && gap.seq > 0) return { ...value, next_action: "Inspect the frame at the coverage gap.",
+    next_request: recordingGet(phone, `frame?id=${value.id}&event=${gap.seq}`) };
+  return { ...value, next_action: page.coverage === "partial" ? "Check the video for missing observations." : null };
+}
+
+const recovery: Record<string, string> = {
+  recording_changed: "Stop here. The original recording is no longer available.",
+  recording_busy: "Check status and confirm the recording ID before continuing.",
+  recording_uncertain: "Check status before repeating any write.",
+  no_recording: "Check the selected phone.",
+  frame_busy: "Retry the frame after one second.",
+  frame_timeout: "Retry the frame once after one second.",
+  frame_unavailable: "Download the MP4 for inspection.",
+  recording_failed: "Check whether the timeline survived.",
+  timeline_unavailable: "Use the video if available. Enable timeline on a future recording.",
+  runner_update_required: "Save the current video before updating the runner."
+};
+
+function recordingFailure(phone: string, action: string, code: string, message: string, status: number, body?: Record<string, unknown>, range?: unknown) {
+  const retryable = action === "frame" && ["frame_busy", "frame_timeout"].includes(code) && typeof body?.id === "string";
+  const suffix = retryable ? "frame?" + new URLSearchParams(body as Record<string,string>) :
+    ["recording_busy", "recording_uncertain"].includes(code) ? "status" : undefined;
+  return json({ error: code, message, retryable, next_action: Object.hasOwn(recovery, code) ? recovery[code] : "Check the request parameters.",
+    ...(code === "frame_out_of_range" && Array.isArray(range) && range.length === 2 && range.every(Number.isFinite) ? { valid_range_s: range } : {}),
+    ...(suffix ? { next_request: recordingGet(phone, suffix) } : {}), ...(retryable ? { retry_after: 1 } : {}) },
+    [400,404,409,413,429,503,504].includes(status) ? status : 502, retryable ? { "Retry-After": "1" } : {});
+}
+
 // status, mark and notes are frequent and change nothing outside the recording: no Activity line.
-const QUIET_RECORDING_ACTIONS = new Set<RecordingAction>(["status", "mark", "notes"]);
-const RECORDING_LABELS: Record<Exclude<RecordingAction, "status" | "mark" | "notes">, string> = {
+const QUIET_RECORDING_ACTIONS = new Set<RecordingAction>(["status", "mark", "notes", "timeline", "frame"]);
+const RECORDING_LABELS: Record<Exclude<RecordingAction, "status" | "mark" | "notes" | "timeline" | "frame">, string> = {
   start: "Started a screen recording", stop: "Stopped the screen recording", discard: "Discarded the screen recording",
   file: "Downloaded the screen recording", grid: "Made a frame grid of the recording" };
 type AgentCall = { userId: number; phoneId: string; agentKeyId: number; label: string; command: string; note: string | null };
@@ -364,12 +406,13 @@ export function createPhoneAgentApi({ user, phones, phone, service, adb, uploadT
         start: { method: "POST", action: "start" }, stop: { method: "POST", action: "stop" },
         discard: { method: "POST", action: "discard" }, status: { method: "GET", action: "status" },
         file: { method: "GET", action: "file" }, grid: { method: "GET", action: "grid" },
+        timeline: { method: "GET", action: "timeline" }, frame: { method: "GET", action: "frame" },
         mark: { method: "POST", action: "mark" }, notes: { method: "GET", action: "notes" } };
       // file?format=grid is the same as grid.
       const query = new URL(request.url).searchParams;
       const named = action === "file" && query.get("format") === "grid" ? "grid" : action;
       const route = Object.hasOwn(methods, named) ? methods[named] : undefined;
-      if (!route) return json({ error: "not_found", message: "Use recording/start, recording/stop, recording/status, recording/file, recording/grid, recording/mark, recording/notes or recording/discard." }, 404);
+      if (!route) return json({ error: "not_found", message: "Use recording/start, recording/stop, recording/status, recording/file, recording/grid, recording/frame, recording/timeline, recording/mark, recording/notes or recording/discard." }, 404);
       if (route.method !== request.method) return json({ error: "method_not_allowed", message: `Use ${route.method} for recording/${action}.` }, 405, { Allow: route.method });
       if (!recording) return json({ error: "not_available", message: "Recording is not available on this server." }, 503);
       try {
@@ -384,6 +427,27 @@ export function createPhoneAgentApi({ user, phones, phone, service, adb, uploadT
           body = {};
           if (raw.quality !== undefined) body.quality = raw.quality;
           if (raw.max_s !== undefined) body.max_s = raw.max_s;
+          if (raw.timeline !== undefined) {
+            if (typeof raw.timeline !== "boolean") return json({ error: "invalid_input", message: "timeline must be boolean." }, 400);
+            body.timeline = raw.timeline;
+          }
+        }
+        if (["stop", "discard"].includes(action) && query.has("id"))
+          return json({ error: "invalid_input", message: "Send id in the JSON body." }, 400);
+        if (["stop", "discard"].includes(action) && request.body && request.headers.get("content-length") !== "0") {
+          const raw = await readJson(request, 4096);
+          if (raw.id !== undefined) body = { id: raw.id };
+        }
+        if (action === "timeline" || action === "frame") {
+          const allowed = action === "frame" ? ["event","t_s","id"] : ["after","limit","id"];
+          for (const key of query.keys()) {
+            if (!allowed.includes(key) || query.getAll(key).length !== 1)
+              return json({ error: "invalid_input", message: "Use each supported parameter once." }, 400);
+          }
+          body = Object.fromEntries(query);
+        }
+        if (body?.id !== undefined && (typeof body.id !== "string" || !RECORDING_ID.test(body.id))) {
+          return json({ error: "invalid_input", message: "id must be a recording UUID." }, 400);
         }
         if (route.action === "mark") {
           const raw = await readJson(request, 4 * 1024);
@@ -401,20 +465,20 @@ export function createPhoneAgentApi({ user, phones, phone, service, adb, uploadT
         }
         if (response.headers.get("content-type")?.startsWith("image/jpeg")) {
           const headers = new Headers({ "Content-Type": "image/jpeg", "Cache-Control": NO_STORE, "X-Content-Type-Options": "nosniff" });
-          for (const [name, value] of response.headers) if (name.startsWith("x-grid-")) headers.set(name, value);
+          for (const [name, value] of response.headers) if (name.startsWith("x-grid-") || name === "x-frame-time-ms" || name === "x-recording-id") headers.set(name, value);
           return new Response(response.body, { headers });
         }
         let value: Record<string, unknown> = {};
         try { value = await response.json() as Record<string, unknown>; } catch {}
         // A runner without the recording routes answers its generic 404 with no errorCode.
         if (response.status === 404 && typeof value.errorCode !== "string" && value.message === undefined) {
-          return json({ error: "runner_update_required", message: runnerUpdateMessage(id, "Recording") }, 503);
+          return recordingFailure(id, action, "runner_update_required", runnerUpdateMessage(id, "Recording"), 503);
         }
         if (!response.ok) {
           const failure = runnerFailure(value);
           const code = failure?.error === "request_failed" ? "recording_failed" : failure?.error ?? "recording_failed";
           const message = failure?.message ?? "The recording request failed. Retry.";
-          return json({ error: code, message }, [400, 404, 409, 413, 503].includes(response.status) ? response.status : 502);
+          return recordingFailure(id, action, code, message, response.status, body, value.valid_range_s);
         }
         if (route.action === "notes" && query.get("format") === "vtt") {
           const notes = Array.isArray(value.notes) ? value.notes as RecordingNote[] : [];
@@ -430,10 +494,12 @@ export function createPhoneAgentApi({ user, phones, phone, service, adb, uploadT
             headers: { "Content-Type": "application/x-subrip; charset=utf-8", "Cache-Control": NO_STORE, "X-Content-Type-Options": "nosniff",
               "Content-Disposition": `attachment; filename="emuly-recording-${id}.srt"` } });
         }
-        return json(value);
+        return json(recordingAdvice(id, action, value));
       } catch (error) {
         if (error instanceof InputError) return json({ error: "invalid_input", message: error.message, ...error.extra }, error.status);
-        return fail(identity, error, "The recording request could not be confirmed. Retry.");
+        if (error instanceof PhoneInputError || error instanceof CoordinationBusyError || error instanceof AdbError)
+          return fail(identity, error, "The recording request could not be confirmed.");
+        return recordingFailure(id, action, "recording_uncertain", "The recording request could not be confirmed.", 504);
       }
     },
     /**

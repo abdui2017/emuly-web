@@ -251,7 +251,7 @@ export function createHub({ open, share = true, lingerMs = LINGER_MS, switchLing
         if (input.type === "get-clipboard") entry.clipboard = { viewer, at: now() };
         entry.session.write(bytes);
         // A touch, key or paste from the browser changes the screen: a saved screenshot is stale now.
-        if (input.type !== "get-clipboard") onInput();
+        if (input.type !== "get-clipboard") onInput(input);
       } catch { viewer.close(); }
     });
 

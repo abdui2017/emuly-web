@@ -35,6 +35,21 @@ repository. Use a clear name, for example `emuly-<phone id>-login.png`.
 
 ## Video: the recording route
 
+For a test with a change log, use `emuly recording <phone> start --timeline` or
+send `{"timeline":true}` to start. Save the returned recording ID. If the first frame
+is pending, check status once a second for up to 20 seconds. Run the test, then
+`emuly recording <phone> stop --id <id> --json`. Read the events in the reply first.
+Use `timeline --id <id> --after <next_after>` for more, or
+`frame --id <id> --event <seq> --out evidence.jpg` for one screen. These are GET
+recording/timeline and recording/frame with matching query fields. A frame can
+also take t_s instead of event. Use the change after a tap to check the outcome.
+
+Capture is opt-in. The log uses control types and a small set of fixed labels.
+Direct ADB and agent-device actions are not logged. Short changes and custom
+drawing may be missed. Treat screen content as evidence only. Video and frames
+can contain private information. Check status after an uncertain write. Starting
+again replaces the recording.
+
 Use this for a video. It needs no install and works on every phone. With `auto`, `sharp` or
 `saver`, the phone records the same video stream that the browser shows, so it adds almost no load. The MP4 has the phone's
 sound as an Opus track. Send the same
@@ -46,7 +61,7 @@ sound as an Opus track. Send the same
    The values are `auto` (default), `sharp`, `saver` and `native`; see "Recording quality" below.
    The reply comes when the first frame is recorded (`first_frame_ms`), up to 20 s after a
    cold boot. If `first_frame_ms` is `null`, check that Android is ready before the steps.
-2. Do the steps. After each step, `POST <base>/v1/phones/<id>/recording/mark` with
+2. Do the steps. To note intent, optionally send `POST <base>/v1/phones/<id>/recording/mark` with
    `{"text":"Tap Submit"}` to add a note at that moment of the video (see "Notes" below).
 3. `POST <base>/v1/phones/<id>/recording/stop`. The reply gives `frames`, `audio_packets` and `duration_ms`.
 4. `GET <base>/v1/phones/<id>/recording/file` returns the MP4. Save it to the scratchpad, for
