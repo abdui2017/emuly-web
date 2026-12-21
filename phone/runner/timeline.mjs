@@ -3,6 +3,12 @@ import { open } from "node:fs/promises";
 import { once } from "node:events";
 
 const MAX_BYTES = 4 * 1024 * 1024, MAX_ROWS = 10000, MAX_QUEUE = 128 * 1024;
+/**
+ * A reader that just connected can have no root window for a moment. Read again soon: after 300 ms with
+ * no read it disconnects (UiReader.java), and the next read would meet the same problem.
+ */
+const ROOT_RETRY_MS = 70, ROOT_TRIES = 4;
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 const labels = new Set(["Sign in", "Log in", "Email", "Password", "Invalid credentials", "Loading", "Settings", "Next", "Cancel", "OK", "Back", "Save"]);
 const knownLabels = new Map([...labels].map(label => [label.toLowerCase(), label]));
 const roles = new Set(["Button", "Switch", "CheckBox", "ProgressBar", "RadioButton", "ImageButton", "TextView", "WebView", "SeekBar", "View"]);
@@ -81,7 +87,7 @@ export function createTimeline({ path, sample, clock = () => performance.now(), 
   const rows = [];
   let stream, pending = "", bytes = 0, flushTimer, sealed = false, partial = false, dropped = 0;
   let anchor, base = 0, lastAction, previous, timer, dirtyAt, reading = false, nextRead = 0, lastChange;
-  let gaps = 0, misses = 0, retried = false, lastPicture;
+  let gaps = 0, misses = 0, rootTries = 0, blockedUntil = 0, running, lastPicture;
   let targets = [], targetsAt = -Infinity, identities = new Map();
   const time = () => Math.max(rows.at(-1)?.t_s ?? 0, Math.round(base + clock() - anchor) / 1000);
   const fail = () => { partial = true; sealed = true; clearTimeout(timer); clearTimeout(flushTimer); };
@@ -131,7 +137,7 @@ export function createTimeline({ path, sample, clock = () => performance.now(), 
       const tree = await sample();
       if (sealed) return;
       if (tree.nodes.length > 256) partial = true;
-      retried = false;
+      rootTries = 0;
       targets = [];
       const unique = new Map();
       const next = project(tree, targets, unique);
@@ -148,28 +154,48 @@ export function createTimeline({ path, sample, clock = () => performance.now(), 
       }
     } catch (error) {
       if (sealed) return;
-      // A newly connected reader can briefly have no root window. One more
-      // look is useful even if Android has already stopped sending frames.
+      // Look again even if Android has already stopped sending frames.
       const noRoot = error?.message === "UI reader: IllegalStateException";
-      if (noRoot && !retried) {
-        retried = true;
+      if (noRoot && ++rootTries < ROOT_TRIES) {
         dirtyAt ??= clock();
         return;
       }
-      retried = false;
+      rootTries = 0;
       gap(noRoot ? "no_window" : error?.reason === "accessibility" ? "accessibility" : "reader_busy");
-      nextRead = clock() + 1000;
+      nextRead = blockedUntil = clock() + 1000;
     } finally {
       reading = false;
-      if (dirtyAt !== undefined) dirty();
+      if (rootTries && !sealed) schedule(ROOT_RETRY_MS);
+      else if (dirtyAt !== undefined) dirty();
     }
+  }
+  function schedule(ms) {
+    clearTimeout(timer);
+    timer = setTimeout(() => { running = observe(); }, Math.max(0, ms));
   }
   function dirty() {
     if (!sample || sealed || anchor === undefined) return;
     dirtyAt ??= clock();
-    if (reading) return;
-    clearTimeout(timer);
-    timer = setTimeout(() => void observe(), Math.max(0, Math.max(nextRead, Math.min(clock() + 120, dirtyAt + 500)) - clock()));
+    if (reading || rootTries) return; // A retry has its own, shorter time.
+    schedule(Math.max(nextRead, Math.min(clock() + 120, dirtyAt + 500)) - clock());
+  }
+  /**
+   * Call before the video ends. A change just before the stop still waits for its read, so do that read
+   * now, while the video can show it. With nothing to read, or a busy reader, it returns at once.
+   */
+  async function settle(ms) {
+    const end = clock() + ms;
+    const pending = () => !sealed && (reading || dirtyAt !== undefined) && clock() >= blockedUntil && clock() < end;
+    for (let last = false; pending() && !last;) {
+      if (!reading) {
+        if (rootTries) await wait(Math.min(ROOT_RETRY_MS, end - clock()));
+        if (!pending()) return;
+        if (!reading) { clearTimeout(timer); running = observe(); }
+        last = true;
+      }
+      await Promise.race([running, wait(end - clock())]);
+      if (rootTries) last = false;
+    }
   }
   function video(ms, picture) {
     if (sealed) return;
@@ -259,7 +285,7 @@ export function createTimeline({ path, sample, clock = () => performance.now(), 
     if (result.next_after === null) delete result.last_change;
     return result;
   }
-  return { video, action, finish, restore, trim, status, page, event: seq => rows[seq - 1] };
+  return { video, action, settle, finish, restore, trim, status, page, event: seq => rows[seq - 1] };
 }
 
 function validRow(row, rows) {

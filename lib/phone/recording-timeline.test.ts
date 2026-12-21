@@ -95,3 +95,50 @@ test("unique controls report boolean updates and omit their private resource nam
   assert.deepEqual(event, { kind: "change", added: [], removed: [], omitted: 0,
     updated: [{ label: "Switch", field: "checked", value: true }] });
 });
+
+test("a stop reads a change that just happened, and does not wait for a still or busy screen", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "timeline-settle-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let label = "Loading", reads = 0, error: Error | undefined;
+  const log = createTimeline({ path: join(dir, "log"), sample: async () => {
+    reads++;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    if (error) throw error;
+    return { nodes: [{ class: "Button", text: label }] };
+  } });
+  log.video(0);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(reads, 1);
+  await log.settle(250);
+  assert.equal(reads, 1, "a still screen needs no read");
+  label = "Invalid credentials";
+  log.video(200, 1);
+  await log.settle(250);
+  assert.equal(reads, 2);
+  assert.deepEqual(log.event(2).added, ["Invalid credentials"]);
+  error = Object.assign(new Error("busy"), { reason: "busy" });
+  log.video(400, 2);
+  await log.settle(250);
+  log.video(410, 3);
+  await log.settle(250);
+  assert.equal(reads, 3, "a busy reader is left alone");
+  assert.equal(log.event(3).reason, "reader_busy");
+  await log.finish();
+});
+
+test("a reader with no window yet is read again before it disconnects", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "timeline-root-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const at: number[] = [];
+  const log = createTimeline({ path: join(dir, "log"), sample: async () => {
+    at.push(performance.now());
+    if (at.length < 3) throw new Error("UI reader: IllegalStateException");
+    return { nodes: [{ class: "Button", text: "Sign in" }] };
+  } });
+  log.video(0);
+  await new Promise(resolve => setTimeout(resolve, 450));
+  await log.finish();
+  assert.equal(at.length, 3);
+  assert.ok(at[1] - at[0] < 200 && at[2] - at[1] < 200, "each retry comes in the 300 ms before the reader disconnects");
+  assert.deepEqual(log.page(0, 20, 8192).events.map((row: { kind: string }) => row.kind), ["screen"]);
+});

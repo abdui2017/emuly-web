@@ -35,6 +35,24 @@ test("split and coalesced scrcpy packets preserve config, keyframe, PTS, and pay
   assert.throws(() => videoPacket(new ArrayBuffer(17)), /Invalid video/);
   assert.throws(() => avcCodec(new Uint8Array([1, 2, 3])), /configuration/);
 });
+test("scrcpy packets are equal for every split of the stream", () => {
+  const packets = [1, 12, 300].map((size, index) => {
+    const b = Buffer.alloc(12 + size, index + 1);
+    b.writeBigUInt64BE(BigInt(index + 1)); b.writeUInt32BE(size, 8);
+    return b;
+  });
+  const stream = Buffer.concat(packets);
+  for (let size = 1; size <= stream.length; size++) {
+    const parser = new ScrcpyPackets(), result: Buffer[] = [];
+    for (let at = 0; at < stream.length; at += size) {
+      const chunk = Buffer.from(stream.subarray(at, at + size));
+      result.push(...parser.push(chunk));
+      chunk.fill(0xff); // A packet must not share memory with the socket's chunk.
+    }
+    assert.deepEqual(result.map(b => videoPacket(Uint8Array.from(b).buffer).pts), [1, 2, 3], `chunks of ${size}`);
+    assert.ok(result.every((b, index) => b.subarray(17).equals(packets[index].subarray(12))), `chunks of ${size}`);
+  }
+});
 test("scrcpy controls match independent big-endian wire fixtures and reject unsafe inputs", () => {
   assert.equal(controlMessage({ type: "key", key: "home" }).toString("hex"), "00000000000300000000000000000001000000030000000000000000");
   const wakeup = controlMessage({ type: "key", key: "wakeup" });

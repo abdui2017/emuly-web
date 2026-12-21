@@ -8,6 +8,9 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createMp4Muxer, HEAD_SIZE, readPacket, restoreMp4Muxer } from "./mp4-mux.mjs";
 
+/** A stop waits at most this long for a UI read of a change that just happened. */
+const SETTLE_MS = 250;
+
 // Screen recording for agents: POST /recording/start, test the app, POST /recording/stop,
 // then GET /recording/file returns an MP4.
 //
@@ -305,8 +308,10 @@ export function createRecorder({ attach, sample, pictureAt, dir = tmpdir(), now 
     await recover();
     if (!current) throw new RecordingError(404, "no_recording", "No recording exists. Start one first.");
     const item = check(id);
-    if (item.state === "recording") await finish(item, "stopped");
-    else await item.done;
+    if (item.state === "recording") {
+      await item.timeline?.settle(SETTLE_MS);
+      await finish(item, "stopped");
+    } else await item.done;
     const result = view(item);
     if (item.timeline) result.timeline = item.timeline.page(0, 20, 8192);
     return result;

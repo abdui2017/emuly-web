@@ -68,6 +68,8 @@ const SNAP_INPUT_MS = 1_000;
 const SNAP_MOVING_MS = 3_000;
 /** The longest snapshot: Chrome's web page can need two restarts. The request deadline also covers fallback. */
 const SNAP_MAX_MS = 14_000;
+/** A recording sample waits this long for the next foreground read. */
+const SHARE_WAIT_MS = 500;
 
 /** An adb call that needs UiAutomation, or that changes accessibility services. */
 export const usesUiAutomation = args => args.some(arg => /\b(uiautomator|am instrument|instrument)\b|accessibility/.test(String(arg)));
@@ -182,14 +184,14 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
   async function look(options, background = false) {
     await check();
     const reader = await connected();
-    readAt = now();
-    const { width, height, xml } = await reader.read();
+    const startedAt = readAt = now();
+    const screen = await reader.read(), { width, height, xml } = screen;
     uiRemaining();
     // Only an explicit foreground request may wake a sleeping web page.
     if (background ? webAsleep(xml) || webEmpty(xml) : await webMissing(xml)) return null;
     const tree = parseUi(xml, options);
     if (!tree) throw new Error("No UI tree");
-    if (!background && foreground) recent = { ref: new WeakRef(tree), at: now() };
+    if (!background && foreground) share(screen, startedAt);
     return { ...tree, width, height };
   }
 
@@ -337,14 +339,39 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
   }
 
   let foreground = 0, recent;
+  const waiting = new Set();
+  /** Give a foreground read to the recording. A read that started before the last input can show the old screen. */
+  function share(screen, startedAt) {
+    if (inputAt() >= startedAt) return;
+    recent = { ref: new WeakRef(screen), at: now() };
+    for (const resolve of waiting) resolve(screen);
+    waiting.clear();
+  }
+  /** The next foreground read, or undefined when they end or after SHARE_WAIT_MS. It adds no read and never delays one. */
+  function nextForeground() {
+    return new Promise(resolve => {
+      const done = screen => { clearTimeout(timer); waiting.delete(done); resolve(screen); };
+      const timer = setTimeout(() => done(), SHARE_WAIT_MS);
+      waiting.add(done);
+    });
+  }
   const priority = work => async options => {
     foreground++;
     try { return await work(options); }
-    finally { foreground--; }
+    finally {
+      // No more foreground reads come: a waiting sample reads the screen itself, at once.
+      if (!--foreground) for (const resolve of waiting) resolve();
+    }
   };
+  /** Parse with the options of a sample: an agent can ask for other nodes, and that is no change on the screen. */
+  const sampled = ({ width, height, xml }) => ({ ...parseUi(xml, { all: false }), width, height });
   async function sample() {
     const cached = recent?.ref.deref();
-    if (cached && !holds && !proxyCalls && now() - recent.at < 120 && inputAt() < recent.at) return cached;
+    if (cached && !holds && !proxyCalls && now() - recent.at < 120 && inputAt() < recent.at) return sampled(cached);
+    if (foreground && !holds && !proxyCalls) {
+      const screen = await nextForeground();
+      if (screen && !holds && !proxyCalls) return sampled(screen);
+    }
     if (foreground || holds || proxyCalls || now() < Math.max(pausedUntil, failedUntil, busyAt + PAUSE_MS)) throw busy();
     await available();
     if (foreground || holds || proxyCalls) throw busy();

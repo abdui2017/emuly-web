@@ -315,3 +315,39 @@ test("recording samples yield to TalkBack, agent-device and foreground holds wit
   assert.equal(text(await live.sample()), "Sign in");
   await live.close();
 });
+
+test("a recording sample reuses the next foreground read, but not one that started before an input", async () => {
+  let inputAt = -Infinity;
+  const { live, state } = phone(ms => ms < 900 ? "old" : "new", { inputAt: () => inputAt });
+  await live.read();
+  state.now += 200; // The last read is too old to reuse.
+  // The input comes while the first read of the snapshot runs, so that read can show the old screen.
+  const session = state.session!, read = session.read;
+  const started: number[] = [];
+  session.read = async () => {
+    started.push(state.now);
+    const screen = await read();
+    if (started.length === 1) { state.now += 10; inputAt = state.now; }
+    return screen;
+  };
+  const agent = live.snapshot();
+  const sample = live.sample();
+  let readsAtSample = 0;
+  void sample.then(() => { readsAtSample = started.length; });
+  assert.equal(text(await agent), "new");
+  assert.ok((await sample).nodes?.length);
+  assert.ok(readsAtSample >= 2, "it skips the read that started before the input");
+  assert.equal(state.opened, 1);
+  await live.close();
+});
+
+test("a waiting recording sample reads the screen itself when the foreground reads end", async () => {
+  const { live, state } = phone(() => "Sign in", { inputAt: () => Infinity }); // No foreground read is fresh enough to share.
+  const agent = live.read(), sample = live.sample();
+  await agent;
+  const before = state.reads, started = performance.now();
+  assert.equal(text(await sample), "Sign in");
+  assert.equal(state.reads, before + 1);
+  assert.ok(performance.now() - started < 300, "it does not wait for the full sharing time");
+  await live.close();
+});
