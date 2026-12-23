@@ -38,6 +38,32 @@ const errors = [
   [/MISSING_SPLIT/, "split_apk", "Choose a standalone or universal APK. Split APK sets are not supported."],
 ];
 
+/** The phones run Android 16. */
+const MAX_MIN_SDK = 36;
+/**
+ * Reads the output of `aapt2 dump badging`. It holds text from the app, and aapt2 does not escape it: a line
+ * break in versionName starts a new line that can look like any field. So only the first line can name the
+ * package, and a field that appears twice makes the file invalid.
+ * @param {string} output
+ */
+function readBadging(output) {
+  const invalid = () => fail(400, "invalid_apk", "The APK has invalid package metadata.");
+  const [first, ...lines] = output.split(/\r?\n/);
+  const [, packageId, versionCode] = first.match(/^package: name='([^']*)' versionCode='(\d+)' /) ?? [];
+  if (!validPackage(packageId)) invalid();
+  /** @param {string} start */
+  const field = start => {
+    const found = lines.filter(line => line.startsWith(start));
+    if (found.length > 1) invalid();
+    return found[0]?.slice(start.length);
+  };
+  // No line means no minSdkVersion, which Android reads as 1. A preview SDK gives a name, for example 'Baklava'.
+  const minimum = field("minSdkVersion:") ?? "'1'";
+  if (!/^'\d+'$/.test(minimum) || Number(minimum.slice(1, -1)) > MAX_MIN_SDK) fail(400, "unsupported_sdk", "This APK requires a newer Android version.");
+  // aapt2 prints testOnly='-1' for true, and no line for false.
+  return { packageId, versionCode, testOnly: field("testOnly=") === "'-1'" };
+}
+
 /** Runs one install step and logs how long it took, also when it fails. */
 async function timed(id, step, work) {
   const startedAt = performance.now();
@@ -201,20 +227,16 @@ export async function createApps({ root, sdk, run, adb, exclusive, booted, onCha
     // RLIMIT_NPROC counts every process for the host UID, including unrelated Codespace services.
     // Keep parser CPU/address-space limits without preventing namespace creation on a busy UID.
     const sandbox = (tool, args) => run("prlimit", ["--as=2147483648", "--cpu=60", "--", "bwrap", ...common, ...environment, tool, ...args], { timeout: 60_000 });
-    const analyzer = "/sdk/cmdline-tools/latest/bin/apkanalyzer";
-    let summary;
     try {
       await sandbox(`${javaHome}/bin/java`, ["-version"]);
     } catch { fail(503, "isolation_unavailable", "APK inspection isolation is unavailable. Update the phone setup."); }
     try {
-      summary = (await sandbox(analyzer, ["apk", "summary", "/input.apk"])).trim().split(/\s+/);
-      const minimum = Number((await sandbox(analyzer, ["manifest", "min-sdk", "/input.apk"])).trim());
-      if (!Number.isFinite(minimum) || minimum > 36) fail(400, "unsupported_sdk", "This APK requires a newer Android version.");
-      const manifest = await sandbox(analyzer, ["manifest", "print", "/input.apk"]);
-      record.testOnly = /android:testOnly="true"/.test(manifest);
       const tools = (await readdir(join(sdk, "build-tools"))).filter(name => /^[\d.]+$/.test(name)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
       if (!tools.length) fail(503, "tools_unavailable", "APK verification tools are missing. Update the phone setup.");
-      await sandbox(`/sdk/build-tools/${tools.at(-1)}/apksigner`, ["verify", "/input.apk"]);
+      const buildTools = `/sdk/build-tools/${tools.at(-1)}`;
+      // Not apkanalyzer: it fails on a valid APK that has a double quote in a manifest value.
+      Object.assign(record, readBadging(await sandbox(`${buildTools}/aapt2`, ["dump", "badging", "/input.apk"])));
+      await sandbox(`${buildTools}/apksigner`, ["verify", "/input.apk"]);
     } catch (error) {
       if (error instanceof AppError) throw error;
       // Keep the user message stable; the runner log carries the parser's own reason.
@@ -224,9 +246,6 @@ export async function createApps({ root, sdk, run, adb, exclusive, booted, onCha
       console.error(`apk-inspect-failed: ${(detail || "no detail").slice(0, 600)}`);
       fail(400, "invalid_apk", "Choose a valid, signed standalone APK. The file could not be verified.");
     }
-    if (!validPackage(summary[0]) || !/^\d+$/.test(summary[1] ?? "")) fail(400, "invalid_apk", "The APK has invalid package metadata.");
-    record.packageId = summary[0];
-    record.versionCode = summary[1];
     return sandbox;
   }
   async function scanServerUrls(record, sandbox) {
