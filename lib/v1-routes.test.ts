@@ -30,5 +30,7 @@ test("v1Refusal answers JSON where Next would send HTML or an empty body, and no
   assert.deepEqual(allowed("/v1/phones/phone-a"), ["DELETE", "GET"]);
   assert.deepEqual(allowed("/v1/phones/phone-a/recording/stop"), ["POST"]);
   assert.deepEqual(allowed("/v1/phones/phone-a/recording/notes"), ["GET"]);
+  assert.deepEqual(allowed("/v1/phones/phone-a/recording/timeline"), ["GET"]);
+  assert.deepEqual(allowed("/v1/phones/phone-a/recording/frame"), ["GET"]);
   assert.equal(allowed("/v1/phones/phone-a/agent-device-proxy/x"), undefined, "a catch-all path is not refused");
 });

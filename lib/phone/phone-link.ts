@@ -51,7 +51,7 @@ export type LinksPath = "/links" | "/links/remove" | "/net-check" | "/link-hints
 export type AppsPath = "/apps" | "/apps/open" | "/app-installs" | `/app-installs/${string}` | "/file-fetches" | `/file-fetches/${string}`;
 export type AppsRequest = { method: "GET" | "POST" | "PUT"; json?: Record<string, unknown>; bytes?: Uint8Array; offset?: number; digest?: string; signal?: AbortSignal };
 export type AdbRequest = { args: string[]; timeout_s: number; binary?: boolean; files?: { name: string; bytes: Uint8Array }[]; key?: string };
-export type RecordingAction = "start" | "stop" | "status" | "file" | "discard" | "grid" | "mark" | "notes";
+export type RecordingAction = "start" | "stop" | "status" | "file" | "discard" | "grid" | "mark" | "notes" | "timeline" | "frame";
 export type ProxyRequest = { method: string; headers: Headers; body?: ReadableStream<Uint8Array> | null; signal?: AbortSignal };
 
 /** One connection per owned phone. Only a read-only probe may fall back; never replay a mutation. */
@@ -349,10 +349,14 @@ export function createEmulyLinks({ token, tunnel, activity, observations, fetch:
     async recording(phone: Owner, action: RecordingAction, body?: Record<string, unknown>): Promise<Response> {
       const routes: Record<RecordingAction, [string, string]> = { start: ["POST", "/recording/start"], stop: ["POST", "/recording/stop"],
         discard: ["POST", "/recording/discard"], status: ["GET", "/recording"], file: ["GET", "/recording/file"], grid: ["GET", "/recording/grid"],
+        timeline: ["GET", "/recording/timeline"], frame: ["GET", "/recording/frame"],
         mark: ["POST", "/recording/mark"], notes: ["GET", "/recording/notes"] };
       const [method, route] = routes[action];
       // grid sends its options (fps, cols, width, count, page) as the query.
-      const path = action === "grid" && body ? `${route}?${new URLSearchParams(Object.entries(body).map(([k, v]) => [k, String(v)]))}` : route;
+      // Older runners ignore new body fields. Version the write route so they reject
+      // a guarded mutation before it can replace or discard an existing recording.
+      const guarded = action === "start" ? body?.timeline === true : (action === "stop" || action === "discard") && body?.id !== undefined;
+      const path = guarded ? `/recording/v1/${action}` : method === "GET" && body ? `${route}?${new URLSearchParams(Object.entries(body).map(([k, v]) => [k, String(v)]))}` : route;
       if (action === "start" || action === "stop") activity?.mark(phone);
       const { entry, release } = acquire(phone);
       let released = false;
@@ -382,9 +386,9 @@ export function createEmulyLinks({ token, tunnel, activity, observations, fetch:
         }
         const bytes = await response.arrayBuffer();
         done();
-        if (action === "grid" && response.ok && type.startsWith("image/jpeg")) {
+        if ((action === "grid" || action === "frame") && response.ok && type.startsWith("image/jpeg")) {
           const forwarded = new Headers({ "content-type": "image/jpeg" });
-          for (const [name, value] of response.headers) if (name.startsWith("x-grid-")) forwarded.set(name, value);
+          for (const [name, value] of response.headers) if (name.startsWith("x-grid-") || name === "x-frame-time-ms" || name === "x-recording-id") forwarded.set(name, value);
           return new Response(bytes, { status: 200, headers: forwarded });
         }
         if (!type.includes("application/json")) {

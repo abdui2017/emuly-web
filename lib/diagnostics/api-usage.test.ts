@@ -26,7 +26,7 @@ async function rowOf(method: string, pathname: string, headers: Record<string, s
 
 test("stored rows hold route templates, never real ids", async () => {
   assert.equal((await rowOf("POST", `/v1/phones/${PHONE}/adb`)).route, "POST /v1/phones/{id}/adb");
-  assert.equal((await rowOf("GET", `/v1/phones/${PHONE}/recording/grid`)).route, "GET /v1/phones/{id}/recording/{status|file|grid|notes}");
+  assert.equal((await rowOf("GET", `/v1/phones/${PHONE}/recording/grid`)).route, "GET /v1/phones/{id}/recording/{status|file|grid|notes|timeline|frame}");
   assert.equal((await rowOf("GET", "/v1/phones")).route, "GET /v1/phones");
   assert.equal((await rowOf("GET", `/v1/nope/${PHONE}`)).route, "GET unknown");
 });

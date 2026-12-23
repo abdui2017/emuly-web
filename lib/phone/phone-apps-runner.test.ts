@@ -11,6 +11,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { createApps } from "../../phone/runner/apps.mjs";
 import { apkUrl, downloadApk } from "../../phone/runner/apk-download.mjs";
 
+/** Output of `aapt2 dump badging` (build-tools 36.0.0). `sdk` and `extra` are whole lines. */
+const badging = ({ versionName = "1.1", sdk = "minSdkVersion:'23'\n", extra = "" } = {}) =>
+  `package: name='com.example.fixture' versionCode='2' versionName='${versionName}' platformBuildVersionName='16' platformBuildVersionCode='36' compileSdkVersion='36' compileSdkVersionCodename='16'\n${sdk}targetSdkVersion:'36'\napplication: label='Fixture' icon=''\n${extra}feature-group: label=''\n`;
+
 test("APK downloads reject unsafe protocols and private destinations before consuming bytes", async () => {
   for (const url of ["http://example.com/a.apk", "https://user:pass@example.com/a.apk", "https://example.com:8443/a.apk", "https://example.com/a.apk#fragment", "file:///tmp/a.apk"])
     assert.throws(() => apkUrl(url));
@@ -117,8 +121,7 @@ test("Installation only succeeds after Android confirms its version; committed i
       const apps = await createApps({ root: join(directory, "operations"), sdk,
         run: async (command: string, args: string[]) => {
           if (command === "readlink") return "/usr/lib/jvm/java-21-openjdk/bin/java\n";
-          if (args.includes("summary")) return "com.example.fixture 2 1.1\n";
-          if (args.includes("min-sdk")) return "23\n";
+          if (args.includes("badging")) return badging();
           return "";
         },
         adb: async (args: string[]) => {
@@ -220,8 +223,7 @@ test("A repeat install with the same sha256 reuses the kept APK; chunks still wo
     const apps = await createApps({ root: join(directory, "operations"), sdk,
       run: async (command: string, args: string[]) => {
         if (command === "readlink") return "/usr/lib/jvm/java-21-openjdk/bin/java\n";
-        if (args.includes("summary")) return "com.example.fixture 2 1.1\n";
-        if (args.includes("min-sdk")) return "23\n";
+        if (args.includes("badging")) return badging();
         return "";
       },
       adb: async (args: string[]) => {
@@ -264,5 +266,60 @@ test("A repeat install with the same sha256 reuses the kept APK; chunks still wo
     await apps.content(wrong.id, Buffer.from("apk"), 0, sha256);
     assert.equal((await apps.complete(wrong.id)).errorCode, "digest_mismatch");
     await assert.rejects(apps.create({ source: "upload", key: randomUUID(), filename: "fixture.apk", totalBytes: 3, sha256: "ABC" }), /sha256/);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("The APK check reads package, version, min SDK and testOnly from aapt2, and never trusts lines the app adds", { timeout: 30_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "apps-check-"));
+  try {
+    const sdk = join(directory, "sdk");
+    for (const version of ["9.0.0", "36.0.0"]) await mkdir(join(sdk, "build-tools", version), { recursive: true });
+    const check = async (name: string, output: string | Error, { signed = true, sdkPath = sdk } = {}) => {
+      const tools: string[] = [];
+      let installArgs: string[] | undefined;
+      const apps = await createApps({ root: join(directory, name.replaceAll(" ", "-")), sdk: sdkPath,
+        run: async (command: string, args: string[]) => {
+          if (command === "readlink") return "/usr/lib/jvm/java-21-openjdk/bin/java\n";
+          const tool = args.find(arg => arg.startsWith("/sdk/"));
+          if (tool) tools.push(tool);
+          if (tool?.endsWith("/apkanalyzer")) throw new Error("SAXParseException; lineNumber: 450; columnNumber: 30");
+          if (tool?.endsWith("/aapt2")) { if (output instanceof Error) throw output; return output; }
+          if (tool?.endsWith("/apksigner") && !signed) throw new Error("DOES NOT VERIFY");
+          return "";
+        },
+        adb: async (args: string[]) => {
+          if (args[0] === "install") { installArgs = args; return "Success\n"; }
+          return "package:com.example.fixture versionCode:2\n";
+        }, booted: async () => true, exclusive: async (work: () => Promise<unknown>) => work() });
+      const { id } = await apps.create({ source: "upload", key: randomUUID(), filename: "fixture.apk", totalBytes: 3 });
+      await apps.content(id, Buffer.from("apk"), 0, createHash("sha256").update("apk").digest("hex"));
+      await apps.complete(id);
+      for (let attempt = 0; attempt < 2000 && !["succeeded", "failed", "interrupted"].includes(apps.status(id).stage); attempt++)
+        await new Promise(resolve => setTimeout(resolve, 1));
+      const { stage, errorCode, packageId, versionCode } = apps.status(id);
+      return { stage, errorCode, packageId, versionCode, testFlag: installArgs?.includes("-t"), tools };
+    };
+    const accepted = { stage: "succeeded", errorCode: undefined, packageId: "com.example.fixture", versionCode: "2", testFlag: false,
+      tools: ["/sdk/build-tools/36.0.0/aapt2", "/sdk/build-tools/36.0.0/apksigner"] };
+    // A quote in meta-data broke apkanalyzer. aapt2 does not print meta-data, but it prints a quote in the name.
+    assert.deepEqual(await check("quotes", badging({ versionName: `1.1 {"keyid":"main"}` })), accepted);
+    assert.deepEqual(await check("test only", badging({ extra: "testOnly='-1'\n" })), { ...accepted, testFlag: true });
+    assert.deepEqual(await check("no min sdk", badging({ sdk: "" })), accepted);
+    assert.deepEqual(await check("newest sdk", badging({ sdk: "minSdkVersion:'36'\n" })), accepted);
+
+    const code = async (...args: Parameters<typeof check>) => { const { stage, errorCode, testFlag } = await check(...args); assert.equal(stage, "failed"); assert.equal(testFlag, undefined, "adb install never ran"); return errorCode; };
+    assert.equal(await code("too new", badging({ sdk: "minSdkVersion:'37'\n" })), "unsupported_sdk");
+    assert.equal(await code("preview sdk", badging({ sdk: "minSdkVersion:'CinnamonBun'\n" })), "unsupported_sdk");
+    assert.equal(await code("not an apk", new Error("error: failed opening zip: Invalid file.")), "invalid_apk");
+    assert.equal(await code("not signed", badging(), { signed: false }), "invalid_apk");
+    assert.equal(await code("no version code", badging().replace("versionCode='2'", "versionCode=''")), "invalid_apk");
+    assert.equal(await code("bad package", badging().replace("com.example.fixture", "fixture;reboot")), "invalid_apk");
+    assert.equal(await code("package not first", `x\n${badging()}`), "invalid_apk");
+    // versionName with a line break: aapt2 prints the app's own minSdkVersion line before the real one.
+    assert.equal(await code("added min sdk", badging({ versionName: "1'\nminSdkVersion:'1'\nx='", sdk: "minSdkVersion:'99'\n" })), "invalid_apk");
+
+    const empty = join(directory, "empty-sdk");
+    await mkdir(join(empty, "build-tools"), { recursive: true });
+    assert.equal(await code("no tools", badging(), { sdkPath: empty }), "tools_unavailable");
   } finally { await rm(directory, { recursive: true, force: true }); }
 });

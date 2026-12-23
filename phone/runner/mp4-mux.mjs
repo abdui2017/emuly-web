@@ -258,7 +258,7 @@ export function createMp4Muxer({ journal } = {}) {
   }
 
   return { add, finish, replay, get audioSamples() { return audio.packets; }, get frames() { return sizes.length; }, get bytes() { return HEAD_SIZE + bytes; },
-    get lastAt() { return lastAt; } };
+    get videoMs() { return times.at(-1) / 1000; }, get lastAt() { return lastAt; } };
 }
 
 /**

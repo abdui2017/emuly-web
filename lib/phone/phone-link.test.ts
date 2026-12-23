@@ -361,6 +361,10 @@ test("every runner call carries x-phone-secret when a runner key is set, and non
       await links.adb(phone, { args: ["shell", "true"], timeout_s: 5 });
       await links.links(phone, "/links");
       await links.recording(phone, "status");
+      await links.recording(phone, "start", { timeline: true });
+      await links.recording(phone, "discard", { id: "guarded" });
+      assert.ok("/recording/v1/start" in seen && "/recording/v1/discard" in seen);
+      assert.ok(!("/recording/start" in seen) && !("/recording/discard" in seen));
       await (await links.proxy(phone, "/agent-device/x", { method: "GET", headers: new Headers() })).arrayBuffer();
       for (const path of ["/screenshot", "/tap", "/apps", "/adb", "/links", "/recording", "/agent-device/x"]) {
         assert.equal(seen[path], runnerKey ?? null, `${path} forwarded=${forwarded}`);

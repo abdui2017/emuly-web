@@ -104,24 +104,42 @@ export function controlMessage(input, { pointerBase = 0 } = {}) {
 }
 
 // Handles split/coalesced TCP chunks. scrcpy sends 12-byte packet headers.
+// Each packet gets one buffer of its final size, so a large frame in many chunks is copied once.
 export class ScrcpyPackets {
-  buffer = Buffer.alloc(0);
+  #head = Buffer.alloc(12);
+  #headBytes = 0;
+  /** The browser packet that is not complete yet: a 17-byte header, then the payload. */
+  #packet;
+  #filled = 0;
   push(chunk) {
-    this.buffer = Buffer.concat([this.buffer, chunk]);
     const packets = [];
-    while (this.buffer.length >= 12) {
-      const size = this.buffer.readUInt32BE(8);
-      if (!size || size > 8 * 1024 * 1024) throw new Error("Invalid video packet");
-      if (this.buffer.length < size + 12) break;
-      const flags = this.buffer.readBigUInt64BE();
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (!this.#packet) {
+        const copied = chunk.copy(this.#head, this.#headBytes, offset);
+        offset += copied;
+        this.#headBytes += copied;
+        if (this.#headBytes < 12) break;
+        const size = this.#head.readUInt32BE(8);
+        if (!size || size > 8 * 1024 * 1024) throw new Error("Invalid video packet");
+        this.#headBytes = 0;
+        // Every byte is written before the packet leaves this class.
+        this.#packet = Buffer.allocUnsafe(17 + size);
+        this.#filled = 17;
+      }
+      const copied = chunk.copy(this.#packet, this.#filled, offset);
+      offset += copied;
+      this.#filled += copied;
+      if (this.#filled < this.#packet.length) break;
+      const packet = this.#packet;
+      this.#packet = undefined;
       // Browser header: flags u8 (config=2,key=1), pts u64, runner send time f64 milliseconds.
-      const header = Buffer.alloc(17);
+      const flags = this.#head.readBigUInt64BE();
       // 5.0.1 header: bit 63 session (off with send_stream_meta=false), 62 config, 61 key, PTS u61.
-      header[0] = Number(flags >> 61n & 3n);
-      header.writeBigUInt64BE(flags & 0x1fffffffffffffffn, 1);
-      header.writeDoubleBE(Date.now(), 9);
-      packets.push(Buffer.concat([header, this.buffer.subarray(12, 12 + size)]));
-      this.buffer = this.buffer.subarray(12 + size);
+      packet[0] = Number(flags >> 61n & 3n);
+      packet.writeBigUInt64BE(flags & 0x1fffffffffffffffn, 1);
+      packet.writeDoubleBE(Date.now(), 9);
+      packets.push(packet);
     }
     return packets;
   }
