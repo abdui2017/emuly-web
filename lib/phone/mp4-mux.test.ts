@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import { appendFile, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -250,12 +251,12 @@ class FakeSession extends EventEmitter {
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-async function recorderFixture(maxBytes?: number, reuse?: string) {
+async function recorderFixture(maxBytes?: number, reuse?: string, sample?: () => Promise<unknown>) {
   const dir = reuse ?? await mkdtemp(join(tmpdir(), "emuly-recording-test-"));
   const session = new FakeSession();
   let time = 1_000;
   const hub = createHub({ open: async () => session });
-  const recorder = createRecorder({ attach: hub.attach, dir, now: () => time, firstFrameWaitMs: 0, qualities: { auto: [], saver: [] }, ...(maxBytes ? { maxBytes } : {}) });
+  const recorder = createRecorder({ attach: hub.attach, dir, now: () => time, firstFrameWaitMs: 0, qualities: { auto: [], saver: [] }, ...(maxBytes ? { maxBytes } : {}), ...(sample ? { sample } : {}) });
   return { dir, session, hub, recorder, tick: (ms: number) => { time += ms; } };
 }
 
@@ -483,6 +484,33 @@ test("recorder note times count from the first frame, not the start request, and
   assert.deepEqual((await again.recorder.notes()).notes, notes.notes);
   assert.equal((await again.recorder.notes()).video_start_at, notes.video_start_at);
   again.hub.closeAll();
+});
+
+test("a timeline hides text from letter keys and from an agent-device request, and passes the request on whole", async t => {
+  const words: string[] = [];
+  const f = await recorderFixture(undefined, undefined, async () => ({ package: "a", nodes: words.map((text, i) => ({ class: "TextView", text, bounds: [0, i * 50, 100, i * 50 + 40] })) }));
+  t.after(async () => { f.hub.closeAll(); await rm(f.dir, { recursive: true, force: true }); });
+  await f.recorder.start({ timeline: true });
+  await flush();
+  f.session.video(2, 0, config(BASE));
+  for (const code of ["36", "49", "42", "48"]) f.recorder.observeInput(["shell", "input", "keyevent", code])(); // h u n t
+  const body = JSON.stringify({ method: "agent_device.command", params: { command: "fill", positionals: ["@e3", "falcon77"] } });
+  const req = Object.assign(new PassThrough(), { method: "POST" }), sent: Buffer[] = [];
+  f.recorder.observeAgentDevice(req as never);
+  req.pipe(new PassThrough().on("data", (chunk: Buffer) => sent.push(chunk)));
+  req.write(body.slice(0, 20));
+  req.end(body.slice(20));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(Buffer.concat(sent).toString(), body);
+  words.push("Results for hunt", "Hello falcon77", "Total");
+  f.session.video(1, 0, annexB(slice(true)));
+  await new Promise(resolve => setTimeout(resolve, 400));
+  const stop = await f.recorder.stop();
+  assert.ok("timeline" in stop);
+  const log = JSON.stringify(stop.timeline.events);
+  assert.match(log, /Results for \[typed\]/);
+  assert.match(log, /Hello \[typed\]/);
+  assert.match(log, /Total/);
 });
 
 test("timeline pins writes, pages successful actions and recovers only complete safe rows", async t => {

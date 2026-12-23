@@ -65,7 +65,7 @@ export function project(tree, { text: withText = true, typed = null } = {}) {
     const password = flags.includes("password"), input = flags.includes("editable") || /(?:EditText|AutoCompleteTextView)$/.test(name);
     const role = password ? PASSWORD : input ? INPUT : roles.has(name) ? name : "View";
     const key = pad && (isDigit(node.text) || isDigit(node.desc));
-    const options = { codes, typed };
+    const options = { codes, pad, typed };
     const text = withText && !password && !input ? key ? "[code]" : safeText(node.text, options) : undefined;
     const desc = withText && !password && !input && !key ? safeText(node.desc, options) : undefined;
     const item = compact({ role, text, desc: desc === text ? undefined : desc, id: password || key ? undefined : safeId(node.id),

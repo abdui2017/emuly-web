@@ -432,3 +432,25 @@ test("a recording keeps a web page awake, and stops that when it ends or another
   assert.equal(state.wakes, 3);
   await live.close();
 });
+
+test("a recording keeps one reader open while its samples go on", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { live, state } = phone(() => "a");
+  for (let i = 0; i < 40; i++) { await live.sample(); state.now += 1000; t.mock.timers.tick(1000); }
+  assert.equal(state.opened, 1);
+  t.mock.timers.tick(15_000);
+  await live.close();
+  assert.equal(state.closed, 1, "it closes when they stop");
+});
+
+test("only a touch, a key or a text ends the wait for a web page, not each request", async () => {
+  const state = { now: 1, input: -Infinity, touched: -Infinity };
+  const live = createLiveUi({ now: () => state.now, sleep: async () => {}, inputAt: () => state.input, touchedAt: () => state.touched, adb: async () => "null\n", dump: async () => { throw new Error("dump"); },
+    open: async () => ({ closed: false, close: async () => {}, read: async () => ({ width: 100, height: 200, xml: web(webView(button)) }) }) });
+  await assert.rejects(live.sample(), { reason: "web" });
+  state.now += 200; state.input = state.now; // For example recording/mark.
+  await assert.rejects(live.sample(), { reason: "web" });
+  state.now += 200; state.touched = state.now;
+  await live.sample();
+  await live.close();
+});

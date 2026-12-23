@@ -1,6 +1,6 @@
 import { createTimeline, adbAction, pictureTime } from "./timeline.mjs";
 import { planInputText } from "./adb-protocol.mjs";
-import { shellTyped } from "./timeline-text.mjs";
+import { agentDeviceTyped, shellTyped } from "./timeline-text.mjs";
 import { extractFrame } from "./recording-frame.mjs";
 import { EventEmitter } from "node:events";
 import { createWriteStream } from "node:fs";
@@ -13,6 +13,8 @@ import { createMp4Muxer, HEAD_SIZE, readPacket, restoreMp4Muxer } from "./mp4-mu
 /** A stop waits at most this long for a UI read of a change that just happened. */
 const isBackspace = key => typeof key === "string" && /^(?:backspace|del)$/i.test(key);
 const SETTLE_MS = 250;
+/** A larger agent-device body is a file, not a command. */
+const MAX_AGENT_BODY = 1024 * 1024;
 
 // Screen recording for agents: POST /recording/start, test the app, POST /recording/stop,
 // then GET /recording/file returns an MP4.
@@ -403,13 +405,24 @@ export function createRecorder({ attach, sample, sampleDone, pictureAt, dir = tm
       const owner = current?.timeline;
       if (!owner) return () => {};
       const args = Array.isArray(input) ? input : null;
-      const kind = args ? adbAction(args) : ({ "/key": "key", "/tap": "tap", "/swipe": "swipe", "/text": "type" })[input];
+      let kind = args ? adbAction(args) : ({ "/key": "key", "/tap": "tap", "/swipe": "swipe", "/text": "type" })[input];
       const typed = !args ? [input === "/text" ? body.text : undefined] : args[0] === "text" ? [args[1]] : [planInputText(args)?.report.typed ?? shellTyped(args)].flat();
       for (const text of typed) owner.typing(text);
       if (args ? kind === "key" && /^(?:67|KEYCODE_DEL|DEL)$/i.test(args[3]) : input === "/key" && isBackspace(body.key)) owner.erasing();
+      // A key that types a letter goes on with the text of the key before it.
+      if (kind === "key" && typed.some(Boolean)) kind = "type";
       const target = kind === "tap" ? owner.target(args ? [Number(args[3]), Number(args[4])] : [body.x, body.y]) : undefined;
       const began = owner.now();
       return () => { if (owner === current?.timeline) owner.action(kind, "adb", target, began); };
+    },
+    /** Call just before an agent-device request is sent on: it reads the text to hide from the body, next to the pipe. */
+    observeAgentDevice: req => {
+      const owner = current?.state === "recording" ? current.timeline : undefined;
+      if (!owner || req.method !== "POST") return;
+      const chunks = [];
+      let size = 0;
+      req.on("data", chunk => { size += chunk.length; if (size <= MAX_AGENT_BODY) chunks.push(chunk); });
+      req.on("end", () => { if (size <= MAX_AGENT_BODY) for (const text of agentDeviceTyped(Buffer.concat(chunks).toString("utf8"))) owner.typing(text); });
     },
     control: ({ type, action, text, key }) => {
       if (type === "paste" || type === "text") current?.timeline?.typing(text);

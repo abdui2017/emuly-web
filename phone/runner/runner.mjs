@@ -242,6 +242,7 @@ async function adbRoute(req, ticket, key) {
     const dump = request.args.some(arg => /\buiautomator\b/.test(String(arg)));
     if (dump) adbDumps++;
     const work = () => keyedAdb(key, request, async () => {
+      if (/\binput\b/.test(request.args.join(" ")) || request.args[0] === "text") touchedAt = Date.now();
       const observed = recorder.observeInput(request.args);
       const result = await runAdb(request, directory);
       if (result.exit_code === 0) observed();
@@ -466,7 +467,7 @@ const SCREENSHOT_REUSE_MS = 1_000;
 let shot; // { epoch, at, png } or { epoch, pending }
 // Raised after each input: runner POST routes, /agent-device/ calls and browser input on scrcpy. A
 // capture from an older epoch may show the screen from before that input, so it is never shared after it.
-let screenEpoch = 0, inputAt = 0;
+let screenEpoch = 0, inputAt = 0, touchedAt = 0;
 const screenChanged = () => { screenEpoch++; inputAt = Date.now(); };
 function screenshot() {
   if (shot?.epoch !== screenEpoch) shot = undefined;
@@ -484,7 +485,7 @@ function screenshot() {
 const readAdb = uiAdb(adb);
 const ui = createUiReader({ adb: readAdb, adbDumping: () => adbDumps > 0 });
 // GET /ui and GET /ui?live=1 (ui-live.mjs): the fast reader, for agents and for the phone page.
-const liveUi = createLiveUi({ adb: readAdb, videoAt: () => scrcpy.lastChangeAt(), inputAt: () => inputAt, dump: options => ui.read({ ...options, keyboard: true }), open: () => openUiSession({ adb: readAdb, ADB, SERIAL }) });
+const liveUi = createLiveUi({ adb: readAdb, videoAt: () => scrcpy.lastChangeAt(), inputAt: () => inputAt, touchedAt: () => touchedAt, dump: options => ui.read({ ...options, keyboard: true }), open: () => openUiSession({ adb: readAdb, ADB, SERIAL }) });
 // POST /talkback (talkback.mjs): TalkBack gestures through the emulator console.
 const talkback = createTalkback({ adb, adbPath: ADB, espeakApk: join(ROOT, "runner", "espeak-ng.apk"), piperApk: join(ROOT, "runner", "piper-tts.apk"), screenChanged: () => screenChanged(),
   // recorder is made later in this file; a line comes only after a TalkBack step, so it exists then.
@@ -759,6 +760,8 @@ const server = createServer(async (req, res) => {
       const release = await liveUi.pause();
       if (res.destroyed) return release();
       res.once("close", release);
+      touchedAt = Date.now();
+      recorder.observeAgentDevice(req);
       return agentDevice.forward(req, res);
     }
     const handler = routes[`${req.method} ${path}`];
@@ -766,7 +769,9 @@ const server = createServer(async (req, res) => {
     let result;
     try {
       const body = req.method === "POST" ? await readBody(req) : {};
-      const observed = ["/tap", "/swipe", "/text", "/key"].includes(path) ? recorder.observeInput(path, body) : null;
+      const input = ["/tap", "/swipe", "/text", "/key"].includes(path);
+      if (input) touchedAt = Date.now();
+      const observed = input ? recorder.observeInput(path, body) : null;
       result = await handler(body);
       if (result?.ok) observed?.();
     }
@@ -788,7 +793,7 @@ const server = createServer(async (req, res) => {
 
 // One shared scrcpy session per quality (scrcpy-hub.mjs). EMULY_SHARED_STREAM=0 gives each viewer its own.
 const scrcpy = createHub({ open: quality => openScrcpy({ adb, ADB, SERIAL, ROOT, quality }),
-  share: process.env.EMULY_SHARED_STREAM !== "0", onInput: input => { screenChanged(); recorder.control(input); } });
+  share: process.env.EMULY_SHARED_STREAM !== "0", onInput: input => { screenChanged(); touchedAt = Date.now(); recorder.control(input); } });
 // Recordings live next to the runner, not in /tmp, so a file survives a runner restart.
 const recorder = createRecorder({ attach: (socket, quality) => scrcpy.attach(socket, quality, { audio: true }), qualities,
   sample: () => liveUi.sample(), sampleDone: () => liveUi.sampleDone(), pictureAt: () => scrcpy.lastChangeAt(), dir: join(ROOT, "recordings") });

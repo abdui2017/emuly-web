@@ -76,6 +76,13 @@ A separate review of the code then found more faults, each shown with a small sc
 - `frame --event` could show the next screen. Rows now have `from_s`, the time of the first picture that can show the change.
 - A reader that cannot start was started again for each sample.
 
+A second review, before the merge, found these. They are fixed in runner 113:
+- A later part of a typed text stayed, for example its second line in a control of its own.
+- A PIN pad that shows its digits gave the first digits of the PIN, because only 4 or more digits were hidden.
+- Text from letter keys, `exec-out input text`, ADB Keyboard and agent-device was not known, so an app could show it.
+- The reader started again every 16 s while a recording read a moving screen, and the log was blind for that time.
+- Any request, also `recording/mark`, ended the wait for a web page. Now only a tap, a swipe, a key or a text does.
+
 ## Result
 The tests in `lib/phone/timeline-captured.test.ts` use the screens that the phone gave. With the old code, four of the
 five fail. The fifth one checks that a real removal stays in the log, and it passes with both.
@@ -121,6 +128,8 @@ The stop is slower because it waits up to 250 ms for the last change. This is ov
   over 0.25 s now has `from_s`, which makes this smaller. `frame --t-s` gives any other moment.
 - Text that the user edits in the middle, with the arrow keys, is known only in its pieces.
 - Two typed texts both show as `[typed]`.
+- One word from the middle of a typed text stays, because it can also be a label of the app. So does a text that
+  agent-device types from a script file on the phone.
 
 ## Risk that stays
 Rules cannot find all private data. A person's name or a chat message can appear in the log. That is why the log

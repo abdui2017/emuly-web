@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createTyped, hasCodeWord, isDigit, isSafeText, MAX_TEXT, safeId, safeText, shellTyped } from "../../phone/runner/timeline-text.mjs";
+import { agentDeviceTyped, createTyped, hasCodeWord, isDigit, isSafeText, MAX_TEXT, safeId, safeText, shellTyped } from "../../phone/runner/timeline-text.mjs";
 
 test("useful test results stay as they are, in any language", () => {
   for (const text of ["Add to cart", "$4,855", "2026", "Order 48213", "3 of 12", "10:45", "22/12/2026", "v1.3.32", "Total: ₹1,24,999.00",
@@ -99,4 +99,47 @@ test("text that a combined shell command types is known", () => {
   assert.deepEqual(shellTyped(["shell", "input", "keyboard", "text", "hunter2"]), ["hunter2"]);
   assert.deepEqual(shellTyped(["shell", "input -d 0 text 'my%spass'; input text two; input keyevent 66"]), ["my pass", "two"]);
   assert.deepEqual(shellTyped(["shell", "input tap 5 5"]), []);
+});
+
+test("a later part of a typed text is hidden, but not a label that shares a word with it", () => {
+  const typed = createTyped(), log = (text: string) => safeText(text, { typed: typed.pattern });
+  const check = () => {
+    assert.equal(log("Dear Bob the vault word is falcon"), "[typed]");
+    assert.equal(log("the vault word is falcon"), "[typed]", "the second line in its own control");
+    assert.equal(log("Draft: …vault word is falcon"), "Draft: …[typed]", "a preview from the middle");
+    assert.equal(log("line two"), "[typed]");
+    assert.equal(log("My falcon"), "My falcon");
+    assert.equal(log("vault"), "vault", "one word can be a label");
+  };
+  typed.add("Dear Bob\nthe vault word is falcon\nline one\nline two");
+  check();
+  typed.end();
+  typed.add("another text");
+  check();
+  const started = performance.now();
+  for (let i = 0; i < 100; i++) { typed.add(`${i} ab cd ef gh `.repeat(140)); typed.end(); }
+  for (let i = 0; i < 50; i++) log("ab cd ef gh ij ".repeat(8));
+  assert.ok(performance.now() - started < 1500, `took ${performance.now() - started} ms`);
+});
+
+test("a PIN pad shows no part of the PIN, and a code with spaces is hidden", () => {
+  for (const text of ["4", "48", "482", "4829", "4 8 2", "48-2"]) assert.equal(safeText(text, { codes: true, pad: true }), "[code]", text);
+  for (const text of ["4 8 2 9 1 3", "48 29 13"]) assert.equal(safeText(text, { codes: true }), "[code]", text);
+  assert.equal(safeText("$4,855 due 10:45, 3 of 12", { codes: true }), "$4,855 due 10:45, 3 of 12");
+});
+
+test("text from letter keys, exec-out, ADB Keyboard and agent-device is known", () => {
+  assert.deepEqual(shellTyped(["shell", "input", "keyevent", "36", "KEYCODE_I", "KEYCODE_SPACE", "KEYCODE_7", "7", "66"]), ["hi 70"]);
+  assert.deepEqual(shellTyped(["shell", "input", "keyevent", "4"]), []);
+  assert.deepEqual(shellTyped(["shell", "input", "keyevent", "67"]), []);
+  assert.deepEqual(shellTyped(["exec-out", "input", "text", "hunter2"]), ["hunter2"]);
+  assert.deepEqual(shellTyped(["shell", "am broadcast -a ADB_INPUT_TEXT --es msg 'my pass'"]), ["my pass"]);
+  assert.deepEqual(shellTyped(["shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", Buffer.from("पासवर्ड").toString("base64")]), ["पासवर्ड"]);
+  const rpc = (params: unknown) => JSON.stringify({ jsonrpc: "2.0", id: 1, method: "agent_device.command", params });
+  assert.deepEqual(agentDeviceTyped(rpc({ command: "type", positionals: ["hunter2"] })), ["hunter2"]);
+  assert.deepEqual(agentDeviceTyped(rpc({ command: "fill", positionals: ["@e3", "my", "pass"] })), ["my", "pass", "my pass"]);
+  assert.deepEqual(agentDeviceTyped(rpc({ command: "find", positionals: ["Email", "fill", "hunter2"] })), ["hunter2"]);
+  assert.deepEqual(agentDeviceTyped(rpc({ command: "find", positionals: ["Add to cart", "click"] })), []);
+  assert.deepEqual(agentDeviceTyped(rpc({ command: "batch", flags: { batchSteps: [{ command: "fill", positionals: ["@e1", "hunter2"] }] } })), ["hunter2"]);
+  assert.deepEqual(agentDeviceTyped("not json"), []);
 });

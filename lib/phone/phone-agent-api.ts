@@ -138,9 +138,14 @@ export const DIRECT_PUT_MAX_BYTES = 16 * 1024 * 1024;
 
 async function readJson(request: Request, limit: number): Promise<Record<string, unknown>> {
   if (!request.headers.get("content-type")?.startsWith("application/json")) bad(415, "Expected JSON.");
+  return parseObject(await readText(request, limit) ?? bad(400, "Request body required."));
+}
+
+/** The body as text, or undefined when the request has none. */
+async function readText(request: Request, limit: number): Promise<string | undefined> {
   if (Number(request.headers.get("content-length")) > limit) bad(413, "Request too large.");
   const reader = request.body?.getReader();
-  if (!reader) bad(400, "Request body required.");
+  if (!reader) return undefined;
   const chunks: Uint8Array[] = []; let size = 0;
   try {
     for (;;) {
@@ -150,8 +155,12 @@ async function readJson(request: Request, limit: number): Promise<Record<string,
       chunks.push(value);
     }
   } finally { reader.releaseLock(); }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function parseObject(text: string): Record<string, unknown> {
   let value: unknown;
-  try { value = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+  try { value = JSON.parse(text); }
   catch { bad(400, "Invalid JSON."); }
   if (!value || typeof value !== "object" || Array.isArray(value)) bad(400, "Expected a JSON object.");
   return value as Record<string, unknown>;
@@ -439,8 +448,9 @@ export function createPhoneAgentApi({ user, phones, phone, service, adb, uploadT
         }
         if (["stop", "discard"].includes(action) && query.has("id"))
           return json({ error: "invalid_input", message: "Send id in the JSON body." }, 400);
-        if (["stop", "discard"].includes(action) && request.body && request.headers.get("content-length") !== "0") {
-          const raw = await readJson(request, 4096);
+        if (["stop", "discard"].includes(action)) {
+          // The body is optional. `curl -X POST` sends no length and no type, and the server then gives an empty stream.
+          const text = await readText(request, 4096), raw = text ? parseObject(text) : {};
           if (raw.id !== undefined) body = { id: raw.id };
         }
         if (action === "timeline" || action === "frame") {
@@ -502,8 +512,9 @@ export function createPhoneAgentApi({ user, phones, phone, service, adb, uploadT
         return json(recordingAdvice(id, action, value));
       } catch (error) {
         if (error instanceof InputError) return json({ error: "invalid_input", message: error.message, ...error.extra }, error.status);
-        if (error instanceof PhoneInputError || error instanceof CoordinationBusyError || error instanceof AdbError)
-          return fail(identity, error, "The recording request could not be confirmed.");
+        const reply = fail(identity, error, "The recording request could not be confirmed.");
+        // GitHub's refusal, a rate limit and a busy phone say what to do. 502 is an unknown result, and so is a write that timed out.
+        if (reply.status !== 502 && !(error instanceof RunnerTimeoutError && route.method === "POST")) return reply;
         return recordingFailure(id, action, "recording_uncertain", "The recording request could not be confirmed.", 504);
       }
     },

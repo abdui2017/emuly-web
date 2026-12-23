@@ -100,10 +100,10 @@ const versionOf = tree => createHash("sha256").update(JSON.stringify([tree.packa
 /**
  * open() starts a UI reader (ui-session.mjs). dump() is the slow way (ui-tree.mjs).
  * videoAt() is the time of the last new picture in the video, or undefined when no video runs.
- * inputAt() is the time of the last tap, key or other input.
- * @param {{ adb: Function, videoAt?: () => number | undefined, inputAt?: () => number, open: () => Promise<any>, dump: (options?: { all?: boolean }) => Promise<any>, now?: () => number, sleep?: (ms: number) => Promise<void> }} options
+ * inputAt() is the time of the last request that can change the screen. touchedAt() is the last tap, swipe, key or text only.
+ * @param {{ adb: Function, videoAt?: () => number | undefined, inputAt?: () => number, touchedAt?: () => number, open: () => Promise<any>, dump: (options?: { all?: boolean }) => Promise<any>, now?: () => number, sleep?: (ms: number) => Promise<void> }} options
  */
-export function createLiveUi({ adb, open, dump, videoAt = () => undefined, inputAt = () => -Infinity, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
+export function createLiveUi({ adb, open, dump, videoAt = () => undefined, inputAt = () => -Infinity, touchedAt = inputAt, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
   let sampleWokeAt = -Infinity;
   let session, opening, idle, holds = 0, pausedUntil = 0, failedUntil = 0, failedFor = FAILED_MS, busyAt = -Infinity, checkedAt = 0, turn = 0, current, currentAt = 0, readAt = 0, gap = SLOW_MS, webGoneAt = 0, webWoken = false, webEmptyAt = 0, webRestartAt = -Infinity, webRestarts = 0;
 
@@ -388,7 +388,7 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
     const version = versionOf(tree);
     opened ??= { from: startedAt, version, since: startedAt };
     if (opened.version !== version) Object.assign(opened, { version, since: startedAt });
-    opened.done = startedAt - opened.since >= WEB_SAME_MS || startedAt - opened.from >= WEB_SETTLE_MS || inputAt() >= opened.from;
+    opened.done = startedAt - opened.since >= WEB_SAME_MS || startedAt - opened.from >= WEB_SETTLE_MS || touchedAt() >= opened.from;
     if (!opened.done) throw notYet();
     return tree;
   }
@@ -443,7 +443,7 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
     } catch (error) {
       if (error?.start) failed(); // Each start pushes the jar and opens a process: not again at once.
       throw error;
-    } finally { if (!foreground && !idle) closeLater(); }
+    } finally { if (!foreground) closeLater(); } // Each sample moves the time, else the reader restarts every 15 s.
   }
 
   return { read: priority(read), snapshot: priority(snapshot), sample, sampleDone, hold, close,
