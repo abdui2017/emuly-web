@@ -1236,6 +1236,7 @@ async function recording(args) {
   if (!page && (params.timeline || action === "stop")) console.log("No timeline available.");
   for (const event of page?.events ?? []) console.log(recordingLine(event));
   if (value.next_action) console.log(value.next_action);
+  for (const hint of value.hints ?? []) console.log(`Hint: ${hint.message}`);
   if (value.next_request) {
     const url = new URL(value.next_request.path, "https://emuly.invalid");
     const flags = [...url.searchParams].map(([key, v]) => "--" + key.replace("_","-") + " " + v);
