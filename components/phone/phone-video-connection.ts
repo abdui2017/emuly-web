@@ -128,6 +128,8 @@ type VideoConnectionOptions = {
   onAudio?: (packet: ReturnType<typeof videoPacket>) => void;
   /** False while the stream must stay on its socket, for example during a recording. */
   canMove?: () => boolean;
+  /** True while someone needs the sound: the speaker is on or a recording runs. See syncSound(). */
+  wantsSound?: () => boolean;
 };
 type SessionOptions = VideoConnectionOptions & {
   /** Direct did not open in DIRECT_OPEN_MS. True: Vercel plays in another session, so keep this socket. */
@@ -335,7 +337,7 @@ export function createPhoneVideoConnection(options: VideoConnectionOptions) {
     return sent;
   }
   start(shown);
-  return { send, reportFallback: () => shown.session?.reportFallback(), dispose() { drop(); shown.session?.dispose(); } };
+  return { send, soundChanged: () => shown.session?.syncSound(), reportFallback: () => shown.session?.reportFallback(), dispose() { drop(); shown.session?.dispose(); } };
 }
 
 /** One session on one socket at a time. dispose() is idempotent and prevents all later delivery.
@@ -374,6 +376,8 @@ function createSession(options: SessionOptions) {
   let lastResume = -Infinity;
   // True once the current socket painted a frame. `frames` resets every second, so it cannot say this.
   let socketPainted = false;
+  // What this Vercel socket last asked for; undefined on a direct socket, which always has sound.
+  let soundSent: boolean | undefined, soundSwitch = false;
   // True after a direct socket passed DIRECT_OPEN_MS and stayed open for the move, until it opens.
   let directPending = false;
   // The newest frame decoded while the tab was hidden; see `held` in the decoder output and resume().
@@ -409,6 +413,34 @@ function createSession(options: SessionOptions) {
   function send(input: Record<string, unknown>) {
     if (state !== "streaming" || socket?.readyState !== WebSocket.OPEN) return false;
     socket.send(JSON.stringify(input)); return true;
+  }
+  /**
+   * Sound through Vercel only when someone needs it.
+   *
+   * Direct sockets always carry sound: they use no Vercel transfer, and the speaker then starts at once.
+   * Through Vercel each byte costs money, so the socket gets sound only while wantsSound() is true. Opus is
+   * 64 kbit/s, about 29 MB for each hour in which the phone plays sound (Android sends none in silence).
+   *
+   * History: until 23 Dec 2026 the Vercel route dropped the page's audio=1. The speaker did nothing there,
+   * and recordings had no sound. A traffic report counted 2.2 GB of unused sound, but it was never sent.
+   *
+   * Measured 23 Dec 2026 with this code and the real scrcpy-hub.mjs in Chrome, simulated networks, no real
+   * phone, 5 runs each (near = RTT 100 ms, far = RTT 300 ms):
+   *   From the speaker click to sound     187-217 ms near, 400-481 ms far (one round trip plus the player's buffer)
+   *   Longest video gap after the click   32-44 ms, as before it. The first click of a page: about 100 ms,
+   *                                       and a control that never asked for sound had the same 104 ms.
+   *   A new recording                     its sound arrives before its first keyframe, so none is lost.
+   *   Sound packets with the speaker off  0
+   *
+   * A new socket asks in its URL (sound=1), so a reconnect keeps the sound. An open socket gets a message,
+   * so the video does not restart. The runner must say "audioSwitch" first: an older one closes the socket
+   * on this message. There the sound starts at the next reconnect.
+   * Call this after each change of wantsSound(). Each pong calls it too, for a change before the first pong.
+   */
+  function syncSound() {
+    const on = options.wantsSound?.() ?? false;
+    if (soundSent === undefined || !soundSwitch || soundSent === on || socket?.readyState !== WebSocket.OPEN) return;
+    soundSent = on; socket.send(JSON.stringify({ type: "audio", on }));
   }
   function dispose() {
     if (state === "disposed") return;
@@ -504,8 +536,9 @@ function createSession(options: SessionOptions) {
       if (!pass) { stop(); void connect(); return; }
       url.searchParams.set("ticket", pass);
       url.searchParams.set("quality", quality);
-      // Always ask for audio: a recording keeps it even while the speaker is off. It costs 64 kbit/s.
-      url.searchParams.set("audio", "1");
+      // Direct: always ask for sound. Vercel: only when someone needs it (see syncSound).
+      soundSwitch = false; soundSent = viaDirect ? undefined : options.wantsSound?.() ?? false;
+      if (viaDirect) url.searchParams.set("audio", "1"); else if (soundSent) url.searchParams.set("sound", "1");
       const ws = new WebSocket(url); socket = ws; ws.binaryType = "arraybuffer";
       let config = new Uint8Array(), needKey = true, lastMessage = Date.now(), lastVideo = lastMessage;
       let decoded = false, painted = false, opened = false;
@@ -613,6 +646,8 @@ function createSession(options: SessionOptions) {
             if (message.type === "pong") {
               offset = message.server - (Date.now() + message.time) / 2; calibrated = true;
               if (Array.isArray(message.capabilities)) onCapabilities?.(message.capabilities.filter((name: unknown): name is string => typeof name === "string"));
+              soundSwitch = Array.isArray(message.capabilities) && message.capabilities.includes("audioSwitch");
+              syncSound();
               return;
             }
             if (message.type === "replay" && Number.isSafeInteger(message.frames) && message.frames > 0) {
@@ -767,7 +802,7 @@ function createSession(options: SessionOptions) {
   window.addEventListener("pagehide", pagehide);
   window.addEventListener("online", networkChanged);
   networkInfo()?.addEventListener?.("change", networkChanged);
-  return { send, reportFallback: () => report?.("screenshot_fallback"), dispose };
+  return { send, syncSound, reportFallback: () => report?.("screenshot_fallback"), dispose };
 }
 
 function createFallback({ id, onState }: VideoConnectionOptions) {
@@ -801,6 +836,7 @@ function createFallback({ id, onState }: VideoConnectionOptions) {
   document.addEventListener("visibilitychange", visibility);
   return {
     send: (_input: Record<string, unknown>) => false,
+    soundChanged() {},
     reportFallback: () => report?.("screenshot_fallback"),
     dispose() {
       if (request.signal.aborted) return;

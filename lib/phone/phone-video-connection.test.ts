@@ -91,9 +91,9 @@ function browser(t: TestContext, supported = true) {
   // How the canvas answers a draw: "ok", "refuse" (returns false, e.g. no 2d context) or "throw".
   let draw: "ok" | "refuse" | "throw" = "ok";
   const direct: string[] = [];
-  let movable = true;
+  let movable = true, sound = false;
   const start = () => {
-    const connection = createPhoneVideoConnection({ id: "phone/a", quality: "auto", onDirect: result => direct.push(result), canMove: () => movable,
+    const connection = createPhoneVideoConnection({ id: "phone/a", quality: "auto", onDirect: result => direct.push(result), canMove: () => movable, wantsSound: () => sound,
       onState: state => states.push(state), onFrame: frame => {
         if (draw === "throw") throw new Error("canvas lost");
         if (draw === "refuse") return false;
@@ -116,6 +116,7 @@ function browser(t: TestContext, supported = true) {
   return { start, clones, drawn, direct, states, sockets, decoders, requests, beacons, timings, beaconRecord, document, window, animations, packet,
     frames: () => frames, saver: () => saver, ticket: (next: typeof ticket) => { ticket = next; },
     canMove: (value: boolean) => { movable = value; },
+    sound: (value: boolean) => { sound = value; },
     fail: (status: number, body: unknown) => { failure = { status, body }; },
     drawMode: (mode: typeof draw) => { draw = mode; }, directResult: (value: unknown) => { directResult = value; } };
 }
@@ -862,4 +863,55 @@ test("move: dispose closes both sockets", async t => {
   session.dispose();
   assert.equal(direct.readyState, 3); assert.equal(vercel.readyState, 3);
   assert.equal(b.states.at(-1), "disposed");
+});
+
+
+const pong = (ws: { onmessage: ((event: { data: string }) => void) | null }, capabilities: string[]) =>
+  ws.onmessage?.({ data: JSON.stringify({ type: "pong", time: Date.now(), server: Date.now(), capabilities }) });
+const soundMessages = (ws: { messages: string[] }) => ws.messages.map(text => JSON.parse(text) as { type: string; on?: boolean }).filter(m => m.type === "audio").map(m => m.on);
+
+test("sound: Vercel gets none until someone needs it, then one message each way on the same socket", async t => {
+  const b = browser(t), session = b.start(); await setImmediate();
+  const ws = b.sockets[0]!;
+  assert.equal(ws.url.searchParams.has("sound") || ws.url.searchParams.has("audio"), false);
+  ws.onopen?.(); pong(ws, ["audioSwitch"]); b.packet(ws, 2); b.packet(ws, 1);
+  assert.deepEqual(soundMessages(ws), []);
+  b.sound(true); session.soundChanged(); session.soundChanged(); pong(ws, ["audioSwitch"]);
+  assert.deepEqual(soundMessages(ws), [true]);
+  b.sound(false); session.soundChanged();
+  assert.deepEqual(soundMessages(ws), [true, false]);
+  assert.equal(b.sockets.length, 1, "the video does not reconnect");
+});
+
+test("sound: a click before the first pong is sent after it, and a reconnect keeps the sound", async t => {
+  const b = browser(t), session = b.start(); await setImmediate();
+  const ws = b.sockets[0]!;
+  ws.onopen?.(); b.sound(true); session.soundChanged();
+  assert.deepEqual(soundMessages(ws), [], "the runner did not say yet that it knows the message");
+  pong(ws, ["audioSwitch"]);
+  assert.deepEqual(soundMessages(ws), [true]);
+  ws.close(); t.mock.timers.tick(1000); await setImmediate();
+  const next = b.sockets[1]!;
+  assert.equal(next.url.searchParams.get("sound"), "1");
+  next.onopen?.(); pong(next, ["audioSwitch"]);
+  assert.deepEqual(soundMessages(next), [], "the URL asked already");
+});
+
+test("sound: an older runner never gets the message, because it would close the video", async t => {
+  const b = browser(t), session = b.start(); await setImmediate();
+  const ws = b.sockets[0]!;
+  ws.onopen?.(); pong(ws, ["clipboard", "hover"]);
+  b.sound(true); session.soundChanged(); pong(ws, ["clipboard", "hover"]);
+  assert.deepEqual(soundMessages(ws), []);
+});
+
+test("sound: a direct socket always carries sound, also after a move from Vercel", async t => {
+  const { b, session, direct, vercel, play, openDirect } = await slowDirect(t);
+  assert.equal(direct.url.searchParams.get("audio"), "1");
+  b.sound(true); pong(vercel, ["audioSwitch"]);
+  assert.deepEqual(soundMessages(vercel), [true]);
+  openDirect(); play(40, vercel, direct);
+  assert.equal(vercel.readyState, 3, "moved");
+  pong(direct, ["audioSwitch"]); b.sound(false); session.soundChanged();
+  assert.deepEqual(soundMessages(direct), []);
 });
