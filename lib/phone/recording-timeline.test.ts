@@ -423,6 +423,14 @@ test("each slow read gives its own gap, with the time from which nobody looked",
   assert.deepEqual(rows.slice(1).map(row => [row.kind, row.reason, row.from_s, row.t_s]), [["gap", "reader_busy", 10, 13], ["gap", "reader_busy", 60, 63]]);
 });
 
+test("a slow read after a tap tells from when a picture can show its change", async t => {
+  // A web login on a phone: the keyboard hid the password field, and the page moved before this read ended.
+  const rows = await steps(t, [{ at: 0, nodes: [label("Password")] }, { at: 5000, nodes: [label("Keyboard")], tap: 1, takes: 3000 }, { at: 9000, nodes: [label("Moved")] }]);
+  const row = rows.find(item => item.updated?.[0].value === "Keyboard")!;
+  assert.deepEqual([row.from_s, row.t_s], [5, 8]);
+  assert.equal(pictureTime(row, [{ kind: "change", t_s: 9, from_s: 6 }], 20), 5.98);
+});
+
 test("an almost empty page keeps the time of its read when the app hangs after it", async t => {
   const keys = Array.from({ length: 20 }, (_, i) => ({ class: "Button", text: "Key " + i, bounds: at(i * 50) }));
   let now = 0, reads = 0;

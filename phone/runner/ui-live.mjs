@@ -77,6 +77,13 @@ const SAMPLE_WAKE_MS = 2_000;
  * the next one it can leave out parts of it, for example the items of a list (seen in Chrome 133). So do not let it sleep.
  */
 const KEEP_AWAKE_MS = 3_000;
+/**
+ * When Chrome starts to report a web page, its first reads can miss a title, repeat a text or have the texts of a hidden
+ * part (seen in Chrome 133, for under 1 s). A recording uses the page only when it stayed equal for this long.
+ */
+const WEB_SAME_MS = 700;
+/** A page that keeps changing is used after this long. */
+const WEB_SETTLE_MS = 3_000;
 /** A recording sample waits this long for the next foreground read. */
 const SHARE_WAIT_MS = 500;
 
@@ -84,6 +91,8 @@ const SHARE_WAIT_MS = 500;
 export const usesUiAutomation = args => args.some(arg => /\b(uiautomator|am instrument|instrument)\b|accessibility/.test(String(arg)));
 
 const busy = () => new UiError(503, "ui_unavailable", "Another tool is reading Android's UI. Use a screenshot until it releases UiAutomation, then request a fresh tree.", "busy");
+
+const notYet = () => new UiError(503, "ui_unavailable", "The web page is not there yet.", "web");
 
 /** A short name for one screen. The page sends it back to ask for the next, different screen. */
 const versionOf = tree => createHash("sha256").update(JSON.stringify([tree.package, tree.rotation, tree.width, tree.height, tree.nodes])).digest("hex").slice(0, 16);
@@ -190,26 +199,27 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
   /** Chrome's web page is empty, and a restart can fill it. */
   const webRepairing = () => webEmptyAt > 0 && (restarting() || webRestarts < WEB_RESTARTS);
 
-  /** One read, or null while Chrome's web page is missing. */
-  async function look(options, background) {
+  /** One read, or null while Chrome's web page is missing. `recording` is set for a sample of a recording. */
+  async function look(options, recording) {
+    const background = recording !== undefined;
     await check();
     const reader = await connected();
     const startedAt = readAt = now();
     const screen = await reader.read(), { width, height, xml } = screen;
     uiRemaining();
-    background?.(xml);
+    if (background) keepAwake(xml, recording);
     // The missing controls would look like removed ones.
     if (background && uiLost(xml)) throw Object.assign(new Error("UI reader: incomplete tree"), { lost: true });
     if (background && (webAsleep(xml) || webEmpty(xml))) {
       // Chrome sleeps again 5 s later. A recording asks only after the picture changed, so this stays rare.
       if (webAsleep(xml) && now() - sampleWokeAt >= SAMPLE_WAKE_MS) { sampleWokeAt = now(); await wakeWeb(adb, now()).catch(() => {}); }
-      throw new UiError(503, "ui_unavailable", "The web page is not there yet.", "web");
+      throw notYet();
     }
     if (!background && await webMissing(xml)) return null;
     const tree = parseUi(xml, options);
     if (!tree) throw new Error("No UI tree");
     if (!background && foreground) share(screen, startedAt);
-    return { ...tree, width, height };
+    return background ? settled(xml, { ...tree, width, height }, startedAt, recording) : { ...tree, width, height };
   }
 
   async function once() {
@@ -358,7 +368,7 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
   let awake, recordings = 0;
   /** Keep the web page of a recording on. An empty one must turn off first, before a wake can fill it (webEmpty). */
   function keepAwake(xml, recording) {
-    if (recording !== recordings) return; // It ended while this read ran.
+    if (recording !== recordings || uiLost(xml)) return; // It ended while this read ran, or the read says nothing about the page.
     if (!hasWeb(xml) || webAsleep(xml) || webEmpty(xml)) return letSleep();
     if (awake) return;
     const wake = () => { if (!holds && !proxyCalls) void wakeWeb(adb, now()).catch(() => {}); };
@@ -368,7 +378,21 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
   }
   /** The recording ends. */
   function sampleDone() { recordings++; letSleep(); }
-  function letSleep() { clearInterval(awake); awake = undefined; }
+  /** The web page that Chrome started to report: `done` when a recording can use it. */
+  let opened;
+  /** Throws while Chrome still builds the web page. After an input the screen changes, so do not wait. */
+  function settled(xml, tree, startedAt, recording) {
+    if (recording !== recordings) return tree; // It ended while this read ran.
+    if (!hasWeb(xml)) { opened = undefined; return tree; }
+    if (opened?.done) return tree;
+    const version = versionOf(tree);
+    opened ??= { from: startedAt, version, since: startedAt };
+    if (opened.version !== version) Object.assign(opened, { version, since: startedAt });
+    opened.done = startedAt - opened.since >= WEB_SAME_MS || startedAt - opened.from >= WEB_SETTLE_MS || inputAt() >= opened.from;
+    if (!opened.done) throw notYet();
+    return tree;
+  }
+  function letSleep() { clearInterval(awake); awake = opened = undefined; }
 
   let foreground = 0, recent;
   const waiting = new Set();
@@ -398,7 +422,7 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
   /** A page below another page is not on the screen. */
   const sampling = { ...SAMPLE, covered: new Set() };
   /** Parse with the options of a sample: an agent can ask for other nodes, and that is no change on the screen. */
-  const sampled = ({ width, height, xml }, startedAt, recording) => (keepAwake(xml, recording), { ...parseUi(xml, sampling), width, height,
+  const sampled = ({ width, height, xml }, startedAt, recording) => (keepAwake(xml, recording), { ...settled(xml, { ...parseUi(xml, sampling), width, height }, startedAt, recording),
     // The picture changed after this read started, so it can be an old screen. The recording then reads once more.
     stale: videoAt() >= startedAt });
   async function sample() {
@@ -413,7 +437,7 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
     await available();
     if (foreground || holds || proxyCalls) throw busy();
     try {
-      const tree = await look(sampling, xml => keepAwake(xml, turn));
+      const tree = await look(sampling, turn);
       if (!tree) throw busy();
       return tree;
     } catch (error) {

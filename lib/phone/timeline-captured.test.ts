@@ -34,7 +34,8 @@ async function record(t: { after: (work: () => Promise<void>) => void }, screens
 }
 
 test("a read that the app did not finish gives no removed controls: React to-do in Chrome", async t => {
-  const full = load("todo-full"), rows = await record(t, [full, load("todo-lost"), load("todo-lost"), full]);
+  const full = load("todo-full"); // A recording uses a new web page when it stayed equal for 0.7 s: about four reads.
+  const rows = await record(t, [full, full, full, full, load("todo-lost"), load("todo-lost"), full]);
   assert.deepEqual(rows.map(row => row.kind), ["screen"], "nothing changed on the screen");
   assert.ok(names(rows[0]!.controls).includes("todos"));
 });

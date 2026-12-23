@@ -14,6 +14,8 @@ const ROOT_RETRY_MS = 70, ROOT_TRIES = 10;
 const BUSY_RETRY_MS = 300, BUSY_TRIES = 4, WEB_TRIES = 12;
 /** An app that draws its screen again can have almost no controls for a moment. Look again this soon. */
 const BLANK_RETRY_MS = 120;
+/** After a read this long, the picture at its end can be newer than what it read. */
+const SLOW_READ_MS = 250;
 /** An app can keep a closed page at a height of 1 px (React Native). A box this thin shows no text. */
 const THIN_PX = 4;
 /** After this long without a good read, the log has a gap. */
@@ -271,7 +273,8 @@ export function createTimeline({ path, sample, text = true, clock = () => perfor
     timer = dirtyAt = undefined;
     reading = true;
     nextRead = clock() + 250;
-    const action = lastAction, startedAt = clock(), changed = changedAt;
+    const action = lastAction, startedAt = clock();
+    let changed = changedAt;
     changedAt = undefined;
     blindSince ??= startedAt;
     try {
@@ -300,6 +303,8 @@ export function createTimeline({ path, sample, text = true, clock = () => perfor
         return false;
       };
       // A picture can show the change from here on.
+      // A slow read with no picture before it, for example after a tap: the change came while it ran.
+      changed ??= at - startedAt > SLOW_READ_MS ? startedAt : undefined;
       const from = changed === undefined ? {} : { from_s: Math.min(time(), Math.max(0, Math.round(changed + lead) / 1000)) };
       let waiting = new Map(), event = diff(previous, next, quiet, waiting);
       if (held && event && (event.kind === "screen" || event.removed.length)) { release(); waiting = new Map(); event = diff(previous, next, quiet, waiting); }

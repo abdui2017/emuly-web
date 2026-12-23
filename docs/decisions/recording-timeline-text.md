@@ -57,11 +57,12 @@ Unit tests passed, but real apps showed more faults. All of these are fixed:
 We first wrote here that the log agreed with the video. That was not true. A video with the log next to it (runner 104)
 showed wrong lines. We then saved the raw screen reads on the phone and found these causes:
 
-| What the log said | Cause | Fix (runner 110) |
+| What the log said | Cause | Fix (runner 112) |
 |---|---|---|
 | Calculator: ten keys removed and added again. The keys never left | The app stopped answering in the middle of a read. Android then returned `null` for each control that it had not fetched yet, and the reader skipped them | `UiReader.java` sees that the parent is gone, reads again, and marks a tree that stays incomplete (`lost="true"`). The timeline never uses such a tree |
 | React to-do: the title and the input field removed and added again | The same. Also: Chrome turns its page off after 5 s, and after a wake-up it can leave out parts of the page, such as the items of a list | A recording wakes the page every 3 s, so it does not turn off |
 | React to-do: "2 items left!" is not in the log | One read took 1.6 s, and the text came and went in that time | Not possible to read. The gap row now has `from_s`: from this time on, nobody looked |
+| React to-do: the title "added" 6 s late (runner 111) | When Chrome starts to report a page, its first reads miss parts, repeat a text or have hidden texts, for under 1 s. The recording also took an empty page from another tool's read | A recording uses a new web page only when it stayed equal for 0.7 s, for at most 3 s, or after an input |
 | Joplin: items of a closed side menu | The app draws the menu below the page, and Android calls it visible | Leave out a layer when its texts lie under the texts of a layer drawn later (`coveredNodes`) |
 | Joplin: buttons of the page before | The app keeps the closed page at a height of 1 px | Leave out boxes thinner than 4 px |
 | Joplin: note text that the video never showed | The app told Android its text, but the web view had not drawn it when Back closed it | Not possible to know from the screen tree. Known limit |
@@ -88,9 +89,15 @@ On the phone, 23 December 2026:
 | React to-do, 1 full recording | 109 | Title and input field still removed and added once: the sleep of Chrome. Fixed in 110 |
 | Chrome page with a wake every 3 s, 21 s | probe | The page stayed complete. Without it, 1 of 2 wake-ups left out an item |
 | Install of Bluesky 1.139.1 | 106 | Installed |
+| React to-do, 3 recordings; web login; Calculator | 110 | All rows agree with the video. One of five `frame --event` pictures of the login was one step late |
+| React to-do, 3 recordings; web login | 111 | In one to-do recording the title was "added" 6 s late. Fixed in 112. One `frame --event` picture of the login was one step early |
+| React to-do, 5 complete recordings; web login; Calculator | 112 | The title and the input field never leave. No wrong row, and no typed text. In the last to-do recording all five `frame --event` pictures are right |
 
-**Not done yet:** the test accounts had no Codespaces hours left. So runner 110 did not run on a phone. The seven apps, the
-speed and `frame --event` in Chrome are not measured again. Joplin's search page is checked only with the captured screen.
+One more to-do recording with runner 112 stopped with `ui_unavailable`: Chrome was in its first start after a boot. In two of
+the five, right after that, the first tap came before the page was ready. Its row has no target.
+
+**Not done:** Settings, Clock, LocalSend and Joplin with runner 112, and the speed again. Joplin's search page is checked only
+with the captured screen.
 
 The last speed numbers are from runner 104, before these fixes:
 
@@ -107,7 +114,11 @@ The stop is slower because it waits up to 250 ms for the last change. This is ov
 - On a busy phone one read can take over 1 s. What comes and goes in that time is only in the video. The gap row says
   from when (`from_s`).
 - A covered layer is found only when the page above has some text over it, or had it before in the same recording.
-- A web page that is already asleep when the recording starts can miss parts after the first wake-up.
+- A web page that needs over 0.7 s with no change while Chrome still builds its tree can miss parts in the first row.
+- The first row of a web page comes about 1 s after the start. A tap before that has no target, and no screen row before it.
+- When a phone already has a video viewer, the video starts with up to some seconds from before the start. The log has no rows for them.
+- After a slow read, the picture of `frame --event` can be from just before or just after that row. A row whose read took
+  over 0.25 s now has `from_s`, which makes this smaller. `frame --t-s` gives any other moment.
 - Text that the user edits in the middle, with the arrow keys, is known only in its pieces.
 - Two typed texts both show as `[typed]`.
 
