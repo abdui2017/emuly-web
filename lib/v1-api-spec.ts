@@ -188,7 +188,8 @@ export const V1_API_SPEC: readonly RouteSpec[] = [
   // Recording.
   { method: "POST", path: "/v1/phones/{id}/recording/{start|stop|mark|discard}", auth: "key", summary: "Start, stop, add a note to, or throw away a screen recording.",
     body: [{ name: "max_s", type: "integer", note: "start: 1 to 1800, default 600." },
-      { name: "timeline", type: "boolean", note: "start: capture a sampled UI timeline. Default false." },
+      { name: "timeline", type: "boolean", note: "start: log what changes on the screen, with its text. Passwords, input fields and common secrets are hidden. Default false." },
+      { name: "timeline_text", type: "boolean", note: "start, with timeline: false logs control types, ids and states only, and no app text. Default true." },
       { name: "id", type: "string", note: "stop or discard only this recording UUID." },
       { name: "quality", type: "string", values: ["native"], note: "start: record at the real screen size." },
       { name: "text", type: "string", note: "mark: 1 to 500 characters." }],
@@ -197,7 +198,7 @@ export const V1_API_SPEC: readonly RouteSpec[] = [
     query: [{ name: "id", type: "string", note: "Recording UUID for timeline or frame." },
       { name: "after", type: "integer", note: "timeline: exclusive event cursor." },
       { name: "limit", type: "integer", note: "timeline: 1 to 100, default 50." },
-      { name: "event", type: "integer", note: "frame: event sequence instead of t_s." },
+      { name: "event", type: "integer", note: "frame: event sequence instead of t_s. For a screen or change, the picture is up to 1 s later, when the app has drawn it." },
       { name: "t_s", type: "number", note: "frame: video time in seconds instead of event." }], docs: SHOTS },
 
   // Apps.

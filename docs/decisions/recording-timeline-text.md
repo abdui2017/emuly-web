@@ -1,0 +1,91 @@
+# Recording timeline: 12 fixed labels, replaced by real screen text (December 2026)
+
+Status: decided on 22 December 2026, built for PR 73 and tested on a real Emuly phone on 23 December 2026 (runner 104). The build plan is `docs/recording-timeline-text-plan.md`.
+
+## What we built first
+The first timeline (PR 73, runner versions 97 and 98) logged screen changes for agents. It wrote text only if the
+text was one of 12 English labels in `phone/runner/timeline.mjs`: Sign in, Log in, Email, Password, Invalid
+credentials, Loading, Settings, Next, Cancel, OK, Back, Save. It wrote all other controls as their type only, such
+as `Button` or `TextView`.
+
+We did this for privacy. The first plan said: "If in doubt, omit the label."
+
+## Why it was bad
+- **It did not do its job.** The goal was to answer "What changed after I tapped Sign in?" from the stop reply
+  alone. For most apps, the reply was only `+ TextView` or `+ Button`. The agent then had to get a picture.
+- **It missed changes.** If one text replaced another in a control of the same type, both were `TextView`. The log
+  showed no change at all. For example, "Cart: 1 item" to "Cart: 2 items" gave no event.
+- **It worked only for English login screens.** Other languages and other apps got no text.
+- **It gave little privacy.** With the same phone access, an agent can read all screen text from
+  `GET /v1/phones/{id}/ui`. The MP4 and its frames show the same text.
+- **The tests hid the problem.** They used labels from the list, so they passed.
+
+## Why we did not see it earlier
+- PR 73 got no correctness review. The codebase review is from 20 December, one day before the PR opened. The
+  comments on the PR checked speed only.
+- The real phone tests used the Settings app and a synthetic login app with the labels from the list.
+- The first plan allowed it: hide a label when in doubt. Nobody then checked if the result was useful.
+
+## Decision
+Log the real text and hide only the sensitive parts:
+- Log the visible text, the icon description and the control ID, for example `+ Button "Add to cart" #add_to_cart`.
+- Never log passwords, text in input fields, typed text or the keyboard.
+- Hide emails, phone numbers, card numbers, one-time codes and tokens.
+- Keep `--timeline` as an opt-in. Add `--no-text` for private apps.
+- Do not merge the 12-label version. PR 73 waits for this change.
+
+## Where the text goes
+- The timeline is a file next to the MP4, in the user's own codespace. Emuly does not save it in its database.
+- Emuly's server passes a reply through when someone asks for it. It must not log the reply.
+- Agents with a key for the phone can read it. Their AI service then gets the text too.
+
+## What the real phone test found
+Unit tests passed, but real apps showed more faults. All of these are fixed:
+
+| Found with | Fault | Fix |
+|---|---|---|
+| Clock | An app that draws its screen again gave removed and added rows with no real change | Compare controls by owner and position first |
+| Calculator | A new page was a long list of removed rows | Write a new `screen` row |
+| Web login in Chrome | Chrome stops giving the page text after 5 s, so "Your username is invalid!" was missing | The sample wakes the page, at most once in 2 s |
+| Calculator | A page opened and closed while reads failed, and the log said nothing | After 1.5 s without a good read, write a gap |
+| Calculator | A small page (Unit converter) was held back as "still opening", and Back then closed it | Hold back only a nearly empty page, and write it before the next action |
+| Joplin | Icons from an icon font were empty boxes | Remove private-use characters |
+| Web login, React to-do | Chrome drew a change up to 0.95 s after the log row, so `frame --event` showed the old page | Take the picture up to 1 s later, but before the next row (runner 106, unit tests only) |
+| Calculator | Late video frames moved the log time by up to 1 s | The frame with the shortest delay sets the clock |
+
+## Result on the real phone
+Seven apps, one scripted run each: Calculator, Settings, Clock, a web login, a React to-do page, LocalSend (Flutter)
+and Joplin (React Native). The log had the main change of every step. We compared it with the video frames. The typed
+email, password and to-do text were not in any log.
+
+| Speed on the same phone | Video only | With timeline |
+|---|---|---|
+| Foreground UI read, p50 / p95 (25 each) | 1135 / 1437 ms | 1059 / 1241 ms |
+| Stop 0.7 s after a tap, median (19 and 18) | 156 ms | 294 ms |
+
+The stop is slower because it waits up to 250 ms for the last change. This is over the planned limit of 50 ms. Memory
+grew by 0.58 MiB in a 2-minute local test.
+
+Known limits: on a busy phone the reader is slow, and the log then has gaps. Two typed texts both show as `[typed]`.
+
+## Risk that stays
+Rules cannot find all private data. A person's name or a chat message can appear in the log. That is why the log
+stays opt-in and why `--no-text` exists.
+
+## Options we did not choose
+| Option | Why not |
+|---|---|
+| More fixed labels | It never covers every app or language |
+| Control IDs only | Many controls, web pages and Compose screens have no ID |
+| Read text from the picture (OCR) | Slower, and needed only for games and custom drawing |
+| An AI model writes a summary | It adds cost, delay and possible errors |
+
+## Lesson
+Test a feature for agents on real apps, not only on sample text that matches the code. Get a correctness review of
+each PR before the merge, and compare the result with the goal of the plan.
+
+## References
+- [Datadog session replay](https://docs.datadoghq.com/session_replay/privacy_options/): one mode shows text except passwords, emails and phone numbers.
+- [Sentry session replay](https://docs.sentry.io/platforms/android/session-replay/privacy/): masks all text by default. It records real customers. Emuly records test phones.
+- [agent-device snapshots](https://incubator.callstack.com/agent-device/docs/snapshots): `diff snapshot` shows added and removed lines.
+- ["Not an A11y"](https://arxiv.org/pdf/2608.08939): app text can carry hidden instructions for agents.

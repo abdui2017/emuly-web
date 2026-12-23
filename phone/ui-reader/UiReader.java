@@ -175,6 +175,7 @@ public final class UiReader {
     flag(xml, "scrollable", node.isScrollable());
     flag(xml, "long-clickable", node.isLongClickable());
     flag(xml, "password", password);
+    flag(xml, "editable", node.isEditable()); // The recording timeline never logs the text of an input field.
     flag(xml, "selected", node.isSelected());
     attribute(xml, "bounds", text(bounds));
     xml.append('>');

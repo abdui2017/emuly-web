@@ -242,9 +242,9 @@ async function adbRoute(req, ticket, key) {
     const dump = request.args.some(arg => /\buiautomator\b/.test(String(arg)));
     if (dump) adbDumps++;
     const work = () => keyedAdb(key, request, async () => {
-      const observed = recorder.observeInput();
+      const observed = recorder.observeInput(request.args);
       const result = await runAdb(request, directory);
-      if (result.exit_code === 0) observed(request.args);
+      if (result.exit_code === 0) observed();
       return result;
     });
     try { return await (usesUiAutomation(request.args) ? liveUi.hold(work) : work()); }
@@ -766,9 +766,9 @@ const server = createServer(async (req, res) => {
     let result;
     try {
       const body = req.method === "POST" ? await readBody(req) : {};
-      const observed = ["/tap", "/swipe", "/text", "/key"].includes(path) ? recorder.observeInput() : null;
+      const observed = ["/tap", "/swipe", "/text", "/key"].includes(path) ? recorder.observeInput(path, body) : null;
       result = await handler(body);
-      if (result?.ok) observed?.(path, body);
+      if (result?.ok) observed?.();
     }
     finally { if (req.method === "POST") screenChanged(); }
     if (result?.png) {

@@ -68,6 +68,10 @@ const SNAP_INPUT_MS = 1_000;
 const SNAP_MOVING_MS = 3_000;
 /** The longest snapshot: Chrome's web page can need two restarts. The request deadline also covers fallback. */
 const SNAP_MAX_MS = 14_000;
+/** What a recording sample reads: no keyboard (its word suggestions show what the user types), and marked input fields. */
+const SAMPLE = { all: false, keys: false, inputs: true };
+/** A recording sample wakes a sleeping web page at most this often. */
+const SAMPLE_WAKE_MS = 2_000;
 /** A recording sample waits this long for the next foreground read. */
 const SHARE_WAIT_MS = 500;
 
@@ -86,6 +90,7 @@ const versionOf = tree => createHash("sha256").update(JSON.stringify([tree.packa
  * @param {{ adb: Function, videoAt?: () => number | undefined, inputAt?: () => number, open: () => Promise<any>, dump: (options?: { all?: boolean }) => Promise<any>, now?: () => number, sleep?: (ms: number) => Promise<void> }} options
  */
 export function createLiveUi({ adb, open, dump, videoAt = () => undefined, inputAt = () => -Infinity, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
+  let sampleWokeAt = -Infinity;
   let session, opening, idle, holds = 0, pausedUntil = 0, failedUntil = 0, failedFor = FAILED_MS, busyAt = -Infinity, checkedAt = 0, turn = 0, current, currentAt = 0, readAt = 0, gap = SLOW_MS, webGoneAt = 0, webWoken = false, webEmptyAt = 0, webRestartAt = -Infinity, webRestarts = 0;
 
   const restarting = () => now() - webRestartAt < WEB_RESTART_MS;
@@ -187,8 +192,12 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
     const startedAt = readAt = now();
     const screen = await reader.read(), { width, height, xml } = screen;
     uiRemaining();
-    // Only an explicit foreground request may wake a sleeping web page.
-    if (background ? webAsleep(xml) || webEmpty(xml) : await webMissing(xml)) return null;
+    if (background && (webAsleep(xml) || webEmpty(xml))) {
+      // Chrome sleeps again 5 s later. A recording asks only after the picture changed, so this stays rare.
+      if (webAsleep(xml) && now() - sampleWokeAt >= SAMPLE_WAKE_MS) { sampleWokeAt = now(); await wakeWeb(adb, now()).catch(() => {}); }
+      throw new UiError(503, "ui_unavailable", "The web page is not there yet.", "web");
+    }
+    if (!background && await webMissing(xml)) return null;
     const tree = parseUi(xml, options);
     if (!tree) throw new Error("No UI tree");
     if (!background && foreground) share(screen, startedAt);
@@ -364,7 +373,7 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
     }
   };
   /** Parse with the options of a sample: an agent can ask for other nodes, and that is no change on the screen. */
-  const sampled = ({ width, height, xml }) => ({ ...parseUi(xml, { all: false }), width, height });
+  const sampled = ({ width, height, xml }) => ({ ...parseUi(xml, SAMPLE), width, height });
   async function sample() {
     const cached = recent?.ref.deref();
     if (cached && !holds && !proxyCalls && now() - recent.at < 120 && inputAt() < recent.at) return sampled(cached);
@@ -376,7 +385,7 @@ export function createLiveUi({ adb, open, dump, videoAt = () => undefined, input
     await available();
     if (foreground || holds || proxyCalls) throw busy();
     try {
-      const tree = await look({ all: false }, true);
+      const tree = await look(SAMPLE, true);
       if (!tree) throw busy();
       return tree;
     } finally { if (!foreground && !idle) closeLater(); }

@@ -431,6 +431,11 @@ export function createPhoneAgentApi({ user, phones, phone, service, adb, uploadT
             if (typeof raw.timeline !== "boolean") return json({ error: "invalid_input", message: "timeline must be boolean." }, 400);
             body.timeline = raw.timeline;
           }
+          if (raw.timeline_text !== undefined) {
+            if (typeof raw.timeline_text !== "boolean") return json({ error: "invalid_input", message: "timeline_text must be boolean." }, 400);
+            if (raw.timeline !== true) return json({ error: "invalid_input", message: "timeline_text needs timeline: true." }, 400);
+            body.timeline_text = raw.timeline_text;
+          }
         }
         if (["stop", "discard"].includes(action) && query.has("id"))
           return json({ error: "invalid_input", message: "Send id in the JSON body." }, 400);

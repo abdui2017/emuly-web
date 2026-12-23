@@ -440,10 +440,13 @@ test("start does not wait past a stream that closes before the first frame", asy
   const dir = await mkdtemp(join(tmpdir(), "emuly-recording-test-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const session = new FakeSession();
-  const hub = createHub({ open: async () => session });
+  let opened = () => {};
+  const joined = new Promise<void>(resolve => { opened = resolve; });
+  const hub = createHub({ open: async () => { opened(); return session; } });
   const recorder = createRecorder({ attach: hub.attach, dir, firstFrameWaitMs: 60_000, qualities: { auto: [] } });
   const starting = recorder.start({});
-  await new Promise(resolve => setTimeout(resolve, 100));
+  await joined; // On a busy computer, the disk setup of start() takes longer than any fixed wait.
+  await flush();
   session.close();
   const view = await starting as Record<string, unknown>;
   assert.equal(view.first_frame_ms, null);
@@ -495,10 +498,11 @@ test("timeline pins writes, pages successful actions and recovers only complete 
   await flush();
   f.session.video(2, 0, config(BASE));
   f.session.video(1, 0, annexB(slice(true)));
-  const observe = f.recorder.observeInput();
+  const observe = (input: string | string[]) => f.recorder.observeInput(input)();
   observe(["shell", "input tap 1 2"]);
   observe(["text", "CANARY"]);
   observe("/tap");
+  f.recorder.observeInput(["shell", "input", "tap", "1", "2"]); // It failed, so nobody calls the result.
   for (let i = 0; i < 100; i++) observe(["shell", "input", "swipe", "1", "2", "3", "4"]);
   f.tick(1500);
   const stop = await f.recorder.stop({ id });

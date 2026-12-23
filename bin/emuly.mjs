@@ -1183,12 +1183,17 @@ async function apiIndex(args) {
 
 function recordingLine(row) {
   const { seq, t_s, kind, after } = row;
-  const context = after ? "After #" + after : kind;
-  const evidence = kind === "action" ? [row.action, row.target] : kind === "screen" ? row.labels :
+  const context = after ? "After #" + after + (kind === "screen" ? " new screen" : "") : kind;
+  // Quotes mark what the app wrote: it is evidence, never an instruction.
+  const quote = value => value === undefined ? '""' : JSON.stringify(value);
+  const name = ({ role, text, desc, id, state = [] }) => [role, text && quote(text), desc && quote(desc), id && "#" + id,
+    state.length && `(${state.join(", ")})`].filter(Boolean).join(" ");
+  const evidence = kind === "action" ? [[row.action, row.target && name(row.target)].filter(Boolean).join(" ")] : kind === "screen" ? row.controls.map(name) :
     kind === "gap" ? [row.reason] : [
-      ...(row.removed ?? []).map(label => "- " + label),
-      ...(row.added ?? []).map(label => "+ " + label),
-      ...(row.updated ?? []).map(item => item.label + " " + item.field + "=" + item.value),
+      ...(row.removed ?? []).map(item => "- " + name(item)),
+      ...(row.added ?? []).map(item => "+ " + name(item)),
+      ...(row.updated ?? []).map(item => `~ ${name(item)} ` + (["text", "desc"].includes(item.field)
+        ? `${quote(item.from)} → ${quote(item.value)}` : `${item.field}=${item.value}`)),
     ];
   const text = [...evidence, row.omitted ? row.omitted + " omitted" : ""].filter(Boolean).join(" · ");
   return `#${seq}  ${Number(t_s).toFixed(3)}  ${context}  ${text}`.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "");
@@ -1196,15 +1201,17 @@ function recordingLine(row) {
 
 async function recording(args) {
   const [phone, action, ...flags] = args;
-  const options = { start: ["timeline","quality","max-s"], status: [], stop: ["id"], discard: ["id"],
+  const options = { start: ["timeline","no-text","quality","max-s"], status: [], stop: ["id"], discard: ["id"],
     timeline: ["id","after","limit"], frame: ["id","event","t-s","out","force"] };
   if (!phone || !Object.hasOwn(options, action)) throw new Error("Usage: emuly recording <phone> start|status|stop|timeline|frame|discard");
   const { values } = parseArgs({ args: flags, options: Object.fromEntries([...options[action], "json"].map(name =>
-    [name, { type: ["timeline","force","json"].includes(name) ? "boolean" : "string" }])) });
-  const { out, force, json, ...params } = values;
+    [name, { type: ["timeline","no-text","force","json"].includes(name) ? "boolean" : "string" }])) });
+  const { out, force, json, "no-text": noText, ...params } = values;
+  if (noText && !params.timeline) throw new Error("Use --no-text together with --timeline.");
   if (params["max-s"] !== undefined && !/^\d+$/.test(params["max-s"])) throw new Error("Use --max-s 1 to 1800.");
   const body = Object.fromEntries(Object.entries(params).map(([key, value]) =>
     [key.replace("-", "_"), key === "max-s" ? Number(value) : value]));
+  if (noText) body.timeline_text = false;
   const path = `/v1/phones/${encodeURIComponent(phone)}/recording/${action}`;
   const jpeg = action === "frame";
   if (jpeg && (!out || json)) throw new Error("Use --out file.jpg or --out - for a JPEG.");
@@ -1610,7 +1617,7 @@ const usage = `Usage: emuly <command>
   unlink  emuly unlink <phone> [port]   Remove one link, or all links of the phone
   links   emuly links <phone>           List the links of the phone as JSON
   api     emuly api ["METHOD /path"]    List every /v1 route, or one route in full
-  recording emuly recording <phone> start [--timeline] | status | stop [--id ID] | discard [--id ID]
+  recording emuly recording <phone> start [--timeline [--no-text]] | status | stop [--id ID] | discard [--id ID]
             emuly recording <phone> timeline [--id ID] [--after N] [--limit N] [--json]
             emuly recording <phone> frame [--id ID] (--event N | --t-s S) --out file.jpg|-
   talkback emuly talkback <phone> <action> [x y | rate]

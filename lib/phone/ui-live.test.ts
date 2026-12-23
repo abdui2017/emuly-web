@@ -178,6 +178,18 @@ test("when Chrome turns its web page off, the reader turns it on again and never
   await live.close();
 });
 
+test("a recording sample turns a sleeping web page on again, but not on each try", async () => {
+  const { live, state } = chrome(wakes => wakes > 0);
+  await assert.rejects(live.sample(), { reason: "web" });
+  assert.equal(state.wakes, 1);
+  assert.match(JSON.stringify(await live.sample()), /Start/);
+  await live.close();
+  const empty = chrome(() => false);
+  for (let i = 0; i < 6; i++) { await assert.rejects(empty.live.sample(), { reason: "web" }); empty.state.now += 300; }
+  assert.equal(empty.state.wakes, 1, "at most one wake in 2 s");
+  await empty.live.close();
+});
+
 test("a web page that is still opening needs no wake, and one that stays empty does not stop the reads", async () => {
   const opening = chrome((_, ms) => ms > 400);
   assert.equal(await opening.hasButton(), true);

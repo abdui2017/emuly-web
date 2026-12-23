@@ -181,10 +181,10 @@ export const wakeWeb = (adb, value = Date.now()) => adb(["shell", `settings put 
 /**
  * The nodes of an open keyboard come last, so they are on top of the app.
  * @param {string} xml the output of `uiautomator dump`, or of UiReader.java, which adds <keyboard bounds="...">
- * @param {{ all?: boolean, keyboard?: number[] | null, keys?: boolean }} options keyboard: its area, when the XML does not
- * have it. keys: false leaves out its keys. all: every node, also behind the keyboard
+ * @param {{ all?: boolean, keyboard?: number[] | null, inputs?: boolean, keys?: boolean }} options keyboard: its area, when the XML does not
+ * have it. keys: false leaves out its keys. all: every node, also behind the keyboard. inputs: true marks input fields and leaves out the text inside them
  */
-export function parseUi(xml, { all = false, keyboard: area, keys = true } = {}) {
+export function parseUi(xml, { all = false, keyboard: area, keys = true, inputs = false } = {}) {
   const start = xml.indexOf("<hierarchy");
   if (start < 0) return null;
   const rotation = Number(attributes(xml.slice(start, xml.indexOf(">", start)))?.rotation ?? 0);
@@ -192,8 +192,15 @@ export function parseUi(xml, { all = false, keyboard: area, keys = true } = {}) 
   const keysAt = xml.indexOf("<keyboard ", start);
   const keyboard = keysAt < 0 ? area : boundsOf(attributes(xml.slice(keysAt, xml.indexOf(">", keysAt))).bounds);
   let packageName = null, key;
-  for (const match of xml.slice(start).matchAll(/<node\b[^>]*>/g)) {
+  // With `inputs`, an input field gets the flag "editable", and the text inside it (a web editor) is left out.
+  let depth = 0, field = Infinity;
+  for (const match of xml.slice(start).matchAll(inputs ? /<node\b[^>]*>|<\/node>/g : /<node\b[^>]*>/g)) {
+    if (match[0] === "</node>") { if (--depth <= field) field = Infinity; continue; }
     const a = attributes(match[0]);
+    const inField = inputs && depth > field;
+    const editable = inputs && (a.editable === "true" || /(?:EditText|AutoCompleteTextView)$/.test(a.class ?? ""));
+    if (inputs && !match[0].endsWith("/>")) { if (editable && !inField) field = depth; depth++; }
+    if (inField) { if (a.clickable !== "true") continue; delete a.text; }
     let bounds = boundsOf(a.bounds);
     const inKeyboard = keysAt >= 0 && keyboard && start + match.index > keysAt;
     if (inKeyboard && !keys) break;
@@ -202,6 +209,7 @@ export function parseUi(xml, { all = false, keyboard: area, keys = true } = {}) 
     packageName ??= a.package || null;
     const flags = FLAGS.filter(([name]) => a[name] === "true").map(([, flag]) => flag);
     if (a.enabled === "false") flags.push("disabled");
+    if (editable) flags.push("editable");
     const visible = bounds[2] > bounds[0] && bounds[3] > bounds[1];
     const useful = a.text || a["content-desc"] || a["resource-id"] || flags.some(flag => flag !== "disabled");
     if (!all && (!visible || !useful)) continue;
