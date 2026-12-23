@@ -99,11 +99,12 @@ On the phone, 23 December 2026:
 | React to-do, 3 recordings; web login; Calculator | 110 | All rows agree with the video. One of five `frame --event` pictures of the login was one step late |
 | React to-do, 3 recordings; web login | 111 | In one to-do recording the title was "added" 6 s late. Fixed in 112. One `frame --event` picture of the login was one step early |
 | React to-do, 5 complete recordings; web login; Calculator | 112 | The title and the input field never leave. No wrong row, and no typed text. In the last to-do recording all five `frame --event` pictures are right |
+| React to-do, 3 recordings; web login; Calculator | 113 | No wrong row, and no typed text |
 
 One more to-do recording with runner 112 stopped with `ui_unavailable`: Chrome was in its first start after a boot. In two of
 the five, right after that, the first tap came before the page was ready. Its row has no target.
 
-**Not done:** Settings, Clock, LocalSend and Joplin with runner 112, and the speed again. Joplin's search page is checked only
+**Not done:** Settings, Clock, LocalSend and Joplin with runner 113, and the speed again. Joplin's search page is checked only
 with the captured screen.
 
 The last speed numbers are from runner 104, before these fixes:
