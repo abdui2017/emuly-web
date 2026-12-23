@@ -16,8 +16,27 @@ const STALE_FRAME_MS = 1_000;
 const STALE_LIMIT_MS = 5_000;
 // Browser -> Vercel -> GitHub port forward -> runner can take several seconds to open.
 const CONNECT_WAIT_MS = 20_000;
-// The direct path (browser -> codespace port 8791) must open in this time, or the browser uses Vercel.
+// The direct path (browser -> codespace port 8791) must open in this time, or the browser starts the
+// Vercel video. Do not raise it: the user sees no picture during this wait. A slow direct socket is not
+// closed at this point; it keeps trying behind the Vercel video (see "The move to direct" below).
 const DIRECT_OPEN_MS = 3_000;
+// The move to direct: the limits. createPhoneVideoConnection explains them and has the measurements.
+// 30 s from the start of the attempt: the direct ticket lives 30 s (TICKET_TTL_MS in
+// phone/runner/direct-ticket.mjs), so the runner refuses a socket that arrives later.
+const DIRECT_KEEP_MS = 30_000;
+// An open direct stream that cannot take over in this time (not smooth, or a recording runs) is closed.
+const MOVE_WAIT_MS = 15_000;
+// The direct video is smooth after this many pictures in a row, for at least SMOOTH_MS, each at most
+// SMOOTH_GAP_MS after the last. The time must be longer than one round trip: see "Why SMOOTH_MS".
+const SMOOTH_FRAMES = 10;
+const SMOOTH_MS = 500;
+const SMOOTH_GAP_MS = 100;
+// How far the direct picture may be behind the picture on the screen at the move, in phone time.
+const MOVE_BEHIND_MS = 50;
+// No new picture for this long: the phone's screen is still, so SMOOTH_FRAMES never comes.
+const STILL_MS = 1_000;
+// No input for this long before the move, so an input on the new socket cannot pass one on the old socket.
+const INPUT_QUIET_MS = 500;
 const directKey = (id: string) => `emuly-direct-failed:${id}`;
 // A direct socket that fails before this time never reached a server: DNS refused the name or the
 // network refused the connection. A slower failure is a timeout, which can be a passing problem.
@@ -107,6 +126,16 @@ type VideoConnectionOptions = {
   onPacket?: (packet: ReturnType<typeof videoPacket>) => void;
   /** Every audio (Opus) packet. The speaker button plays them. */
   onAudio?: (packet: ReturnType<typeof videoPacket>) => void;
+  /** False while the stream must stay on its socket, for example during a recording. */
+  canMove?: () => boolean;
+};
+type SessionOptions = VideoConnectionOptions & {
+  /** Direct did not open in DIRECT_OPEN_MS. True: Vercel plays in another session, so keep this socket. */
+  onDirectSlow: () => boolean;
+  /** True while this session keeps trying direct behind the Vercel video. The user does not see it. */
+  waiting: () => boolean;
+  /** True while the user watches another session: do not decode the replay (see "The replay burst"). */
+  skipReplay: () => boolean;
 };
 
 /** The ticket route answers 409 with a distinct code once the phone row is no longer running. */
@@ -118,12 +147,202 @@ async function phoneStopped(response: Response) {
   } catch { return false; }
 }
 
-/** Starts one live session. dispose() is idempotent and prevents all later delivery.
- * Attempts move connecting -> streaming/retrying; visibility suspends and resumes them.
- * Unsupported browsers stay in fallback. Disposal is terminal for either path.
+type Slot = { session?: ReturnType<typeof createSession>; state: VideoConnectionState; pts: number };
+
+/**
+ * The live video of one phone. It shows one session, and it can move from Vercel to direct.
+ *
+ * The move to direct (measured 23 Dec 2026)
+ * -----------------------------------------
+ * Before: a direct socket that did not open in 3 s was closed, and the video stayed on Vercel until a
+ * later reconnect, often for almost 5 minutes. All that video used Vercel traffic, also when direct
+ * needed only 1 or 2 s more. Now: at 3 s the Vercel video starts, exactly as before. The direct socket
+ * stays open behind it (`waiting`). When its video is smooth, the canvas changes to it and the Vercel
+ * socket closes. Why not a longer wait: on a network that blocks direct, each user would wait longer
+ * for the first picture.
+ *
+ * Test: this code and the real scrcpy-hub.mjs, in Chrome, with a 486x1080, 60 fps, 4 Mbit/s video that
+ * always moves. The networks are simulated, no real phone: near = ticket 200 ms, RTT 80 ms direct and
+ * 100 ms Vercel; far = ticket 600 ms, RTT 250 ms and 300 ms.
+ *
+ * Prototypes, longest time with no new picture around the move, 12 runs for each cell:
+ *   How the video moves                       near             far
+ *   No move (normal video)                    33-48 ms         32-46 ms
+ *   Close Vercel, then connect to direct      638 ms to > 3 s  mostly > 4 s
+ *   Move at the first direct picture          32-1273 ms       34-1395 ms
+ *   Move after 10 smooth direct pictures      32-47 ms         33-50 ms
+ * This code, 15 runs for each network, direct opens after about 5 s:
+ *   Longest pause at or after the move        31-44 ms         35-48 ms
+ *   Both videos run together                  0.6-1.7 s        0.9-2.0 s
+ *   All 30 runs moved. The first picture came at the same time as with no direct (3.8 s and 5.3 s).
+ *
+ * The replay burst: a new viewer first gets a replay of up to 90 frames (scrcpy-hub.mjs). While the
+ * decoder works on them, live frames wait. With more than 5 in its queue the page skips to a keyframe,
+ * and the second time it reconnects ("queue_full"). So the first direct picture is a bad time to move.
+ * The burst also slowed the Vercel video that the user saw (1 run of 12 had a 1.2 s gap). So the waiting
+ * session skips a long replay and asks for a new keyframe.
+ *
+ * Why SMOOTH_MS: frames that waited in the decoder come out fast, and 10 of them can look smooth just
+ * before a keyframe wait of one round trip.
+ *
+ * Known and not fixed here: the start of the Vercel video has a pause just after its first picture, from
+ * the same burst: up to 1.3 s near (4 of 15 runs above 1 s), 0.3 s far. A control where direct never
+ * opened had it too. When direct opened during that pause, 2 of 15 far runs had 0.8 s in place of 0.3 s.
+ *
+ * To measure again on localhost: give the two servers different IP addresses. Chrome opens one new
+ * WebSocket at a time for each address, so the Vercel socket would wait for the direct one.
+ *
+ * Rules, and the problem that each one prevents:
+ * - Only a timeout keeps its socket. A fast failure is a network block (DIRECT_BLOCKED_MS): no use to wait.
+ * - The move waits while a finger or a key is down, and for INPUT_QUIET_MS after an input. The runner
+ *   releases touches and keys when their socket closes, so a move in a swipe would cut the swipe.
+ * - No move while canMove() is false (a recording): two sockets would give the file double or lost packets.
+ * - The picture never goes back in time: after the move, direct frames that the user already saw on
+ *   Vercel are skipped. Both sockets get the same encoder's frames, so their pts values compare.
+ * - A still screen sends no frames. Then the move waits STILL_MS and needs the direct picture to be as
+ *   new as the one on the screen.
+ * - When the Vercel video has no picture or is reconnecting, there is nothing to protect: move at once.
+ * - Any problem on the waiting socket closes only that socket. The user keeps the Vercel video.
+ * - The waiting session sends no callbacks. Only its last audio header is kept and passed on at the move.
  */
 export function createPhoneVideoConnection(options: VideoConnectionOptions) {
   if (!("VideoDecoder" in window)) return createFallback(options);
+  const { id } = options;
+  let shown: Slot = { state: "suspended", pts: -Infinity };
+  let waiting: Slot | undefined;
+  let delivered: VideoConnectionState | undefined;
+  let deadline: ReturnType<typeof setTimeout> | undefined, still: ReturnType<typeof setTimeout> | undefined;
+  let smooth = 0, smoothSince = 0, lastDirectAt = -Infinity, skipUntil = -Infinity, lastInput = -Infinity;
+  let audioConfig: ReturnType<typeof videoPacket> | undefined;
+  const down = new Set<string>();
+
+  function deliver(state: VideoConnectionState) {
+    // The Vercel session starts "suspended", like every session. The page is still connecting then.
+    if (delivered === state || (delivered && state === "suspended" && !document.hidden)) return;
+    delivered = state; options.onState(state);
+  }
+  function endWaiting() {
+    clearTimeout(deadline); clearTimeout(still);
+    const slot = waiting; waiting = undefined; audioConfig = undefined;
+    return slot;
+  }
+  function drop() { endWaiting()?.session?.dispose(); }
+  function keepTrying(slot: Slot) {
+    // A hidden page connects again when it returns, so it needs no second socket.
+    if (slot !== shown || document.hidden) return false;
+    drop();
+    waiting = slot; smooth = 0; lastDirectAt = -Infinity;
+    deadline = setTimeout(drop, DIRECT_KEEP_MS - DIRECT_OPEN_MS);
+    shown = { state: "suspended", pts: -Infinity };
+    start(shown);
+    return true;
+  }
+  /** Shows the waiting direct session and closes the Vercel one. */
+  function move() {
+    const old = shown, header = audioConfig, next = endWaiting()!;
+    // Before the dispose, so the last callbacks of the old session reach nobody.
+    shown = next; skipUntil = old.pts;
+    old.session?.dispose(); down.clear();
+    // Direct works, so a later reconnect must try it first.
+    forgetDirectFailed(id);
+    if (header) { options.onPacket?.(header); options.onAudio?.(header); }
+    if (next.state === "streaming") deliver("streaming");
+  }
+  const canMove = () => !down.size && performance.now() - lastInput >= INPUT_QUIET_MS && options.canMove?.() !== false;
+  /** No direct picture came for STILL_MS. */
+  function checkStill() {
+    if (!waiting) return;
+    // An older direct picture means that frames were lost: wait for the next one, or for the deadline.
+    if (waiting.pts < shown.pts) return;
+    if (!canMove()) { still = setTimeout(checkStill, STILL_MS); return; }
+    const newer = waiting.pts > shown.pts;
+    move();
+    // The canvas does not have this picture, and a still phone does not send it again.
+    if (newer) shown.session?.send({ type: "keyframe" });
+  }
+  function directFrame(slot: Slot, frame: VideoFrame) {
+    const now = performance.now();
+    if (now - lastDirectAt <= SMOOTH_GAP_MS) smooth++; else { smooth = 0; smoothSince = now; }
+    lastDirectAt = now; slot.pts = frame.timestamp;
+    if (shown.state !== "streaming") {
+      // The canvas may have a newer picture than this one: move() skips to it if it is close.
+      if (options.canMove?.() !== false) move();
+      return;
+    }
+    clearTimeout(still); still = setTimeout(checkStill, STILL_MS);
+    if (smooth >= SMOOTH_FRAMES && now - smoothSince >= SMOOTH_MS && shown.pts - slot.pts <= MOVE_BEHIND_MS * 1000 && canMove()) move();
+  }
+  function start(slot: Slot) {
+    const visible = () => slot === shown;
+    slot.session = createSession({ ...options,
+      waiting: () => slot === waiting,
+      skipReplay: () => slot === waiting && shown.state === "streaming",
+      onDirectSlow: () => keepTrying(slot),
+      onState(state) {
+        slot.state = state;
+        if (slot === waiting) {
+          // It did not open, it closed, or the page is hidden. The Vercel video goes on.
+          if (state === "streaming") return;
+          if (state !== "connecting") drop();
+          return;
+        }
+        if (!visible()) return;
+        if (state === "stopped" || state === "fallback" || state === "disposed") drop();
+        if (state === "retrying" && waiting?.state === "streaming" && options.canMove?.() !== false) {
+          // Vercel closed while direct already has a picture: use direct, and get the current picture.
+          move(); shown.session?.send({ type: "keyframe" });
+          return;
+        }
+        deliver(state);
+      },
+      onFrame(frame) {
+        // True: the waiting session handles the frame as painted, so its checks work as usual.
+        if (slot === waiting) { directFrame(slot, frame); if (slot === waiting) return true; }
+        if (!visible()) return false;
+        const behind = skipUntil - frame.timestamp;
+        // The limit keeps the video alive if the phone's clock ever starts again from zero.
+        if (behind >= 0 && behind <= MOVE_BEHIND_MS * 1000) return true;
+        skipUntil = -Infinity;
+        const drawn = options.onFrame(frame);
+        if (drawn) slot.pts = frame.timestamp;
+        return drawn;
+      },
+      onStats: stats => { if (visible()) options.onStats(stats); },
+      // The waiting stream has a delay or a slow decoder: it is not good enough to move to.
+      onSaver: () => { if (slot === waiting) drop(); else if (visible()) options.onSaver(); },
+      onCapabilities: names => { if (visible()) options.onCapabilities?.(names); },
+      onClipboard: clipboard => { if (visible()) options.onClipboard?.(clipboard); },
+      onDirect(result) {
+        if (slot === waiting && result === "ok") { clearTimeout(deadline); deadline = setTimeout(drop, MOVE_WAIT_MS); }
+        // The Vercel session found direct itself (a network change): one direct stream is enough.
+        else if (visible() && result === "ok") drop();
+        options.onDirect?.(result);
+      },
+      onOpen: () => { if (visible()) options.onOpen?.(); },
+      onPacket: packet => { if (visible()) options.onPacket?.(packet); },
+      onAudio(packet) {
+        if (slot === waiting && packet.config) audioConfig = packet;
+        if (visible()) options.onAudio?.(packet);
+      },
+    });
+  }
+  function send(input: Record<string, unknown>) {
+    // A hover changes nothing on the phone, so it does not hold the move.
+    if (input.type !== "hover") lastInput = performance.now();
+    const name = input.type === "touch" ? `touch:${String(input.pointer)}` : input.type === "key" && input.action ? `key:${String(input.key)}` : "";
+    const sent = shown.session?.send(input) ?? false;
+    if (name) { if (input.action === "up" || input.action === "cancel") down.delete(name); else if (sent) down.add(name); }
+    return sent;
+  }
+  start(shown);
+  return { send, reportFallback: () => shown.session?.reportFallback(), dispose() { drop(); shown.session?.dispose(); } };
+}
+
+/** One session on one socket at a time. dispose() is idempotent and prevents all later delivery.
+ * Attempts move connecting -> streaming/retrying; visibility suspends and resumes them.
+ * Unsupported browsers stay in fallback. Disposal is terminal for either path.
+ */
+function createSession(options: SessionOptions) {
   const { id, quality, onState, onFrame, onStats, onSaver, onCapabilities, onClipboard, onOpen, onPacket, onAudio } = options;
   let state: VideoConnectionState = "suspended";
   let socket: WebSocket | null = null;
@@ -155,6 +374,8 @@ export function createPhoneVideoConnection(options: VideoConnectionOptions) {
   let lastResume = -Infinity;
   // True once the current socket painted a frame. `frames` resets every second, so it cannot say this.
   let socketPainted = false;
+  // True after a direct socket passed DIRECT_OPEN_MS and stayed open for the move, until it opens.
+  let directPending = false;
   // The newest frame decoded while the tab was hidden; see `held` in the decoder output and resume().
   // Rule: it exists only while the tab is hidden on a socket that already painted. resume() always
   // takes it (draws it, or drops it), and stop() drops it, so it never outlives that socket or that hide.
@@ -191,6 +412,9 @@ export function createPhoneVideoConnection(options: VideoConnectionOptions) {
   }
   function dispose() {
     if (state === "disposed") return;
+    // The server keeps only the first direct_path report of an attempt. So a waiting socket reports its
+    // timeout here, at the end, and not at 3 s: a socket that opens later must count as "ok".
+    if (directPending) report?.("direct_path", "timeout");
     transition("disposed"); clearTimeout(hiddenTimer); stop();
     report = undefined; flushPhoneTiming();
     document.removeEventListener("visibilitychange", visibility);
@@ -202,6 +426,8 @@ export function createPhoneVideoConnection(options: VideoConnectionOptions) {
   /** The user changed network: the old note may be wrong now, so forget it and try direct again. */
   function networkChanged() {
     forgetDirectFailed(id);
+    // The waiting socket belongs to the old network. The Vercel session below tries direct again.
+    if (options.waiting()) { transition("retrying"); return; }
     if (state === "disposed" || document.hidden || !skippedDirect) return;
     retry = 0; void connect();
   }
@@ -285,7 +511,7 @@ export function createPhoneVideoConnection(options: VideoConnectionOptions) {
       let decoded = false, painted = false, opened = false;
       // A late viewer first gets a replay of the recent video, so its screen matches the phone at once.
       // Those frames are old on purpose: skip the age checks, and draw only the last one.
-      let replayIncoming = 0, replayPaint = 0;
+      let replayIncoming = 0, replayPaint = 0, dropReplay = false;
       socketPainted = false;
       // Do not remove or merge this check into the pong-based watchdog "for efficiency".
       // Pongs prove only that the socket is open, not that video works. When pongs counted as
@@ -298,6 +524,8 @@ export function createPhoneVideoConnection(options: VideoConnectionOptions) {
       const stale = () => { report?.("reconnect", "stale"); ws.close(); };
       // The direct path did not open: remember it and use Vercel at once, with no retry delay.
       const directFallback = () => {
+        // It waited behind the Vercel video and closed: end only this session.
+        if (options.waiting()) { transition("retrying"); return; }
         const result = performance.now() - directStarted < DIRECT_BLOCKED_MS ? "blocked" : "slow";
         markDirectFailed(id, result);
         // Show the network notice only after the server has checked the port, so a closed port
@@ -311,7 +539,12 @@ export function createPhoneVideoConnection(options: VideoConnectionOptions) {
       };
       firstFrame = setTimeout(() => {
         if (!current(ws, attempt) || opened) return;
-        if (viaDirect) directFallback(); else stale();
+        if (!viaDirect) { stale(); return; }
+        // Too slow, but maybe not broken. The note must come first: the Vercel session reads it and then
+        // asks for a relay ticket. Without the note it would try direct itself.
+        markDirectFailed(id, "slow");
+        if (!options.onDirectSlow()) { directFallback(); return; }
+        directPending = true; options.onDirect?.("slow");
       }, viaDirect ? DIRECT_OPEN_MS : CONNECT_WAIT_MS);
       watchdog = setInterval(() => {
         if (!current(ws, attempt) || !opened) return;
@@ -345,7 +578,8 @@ export function createPhoneVideoConnection(options: VideoConnectionOptions) {
               painted = true; socketPainted = true; clearTimeout(firstFrame);
               // Two animation callbacks observe a rendering opportunity after canvas submission.
               afterPaint(() => afterPaint(() => {
-                if (current(ws, attempt) && !document.hidden) report?.("first_painted");
+                // A waiting session draws nothing, so its frames are no first paint for the user.
+                if (current(ws, attempt) && !document.hidden && !options.waiting()) report?.("first_painted");
               }));
             }
             if (!timing.replay) delay = calibrated ? Math.max(0, Date.now() + offset - timing.sent) : 0;
@@ -363,7 +597,7 @@ export function createPhoneVideoConnection(options: VideoConnectionOptions) {
       });
       ws.onopen = () => {
         if (!current(ws, attempt)) return;
-        opened = true; lastMessage = lastVideo = Date.now();
+        opened = true; directPending = false; lastMessage = lastVideo = Date.now();
         if (viaDirect) { options.onDirect?.("ok"); void reportDirect(id, "ok"); report?.("direct_path"); }
         onOpen?.();
         clearTimeout(firstFrame);
@@ -382,7 +616,11 @@ export function createPhoneVideoConnection(options: VideoConnectionOptions) {
               return;
             }
             if (message.type === "replay" && Number.isSafeInteger(message.frames) && message.frames > 0) {
-              replayIncoming = replayPaint = Math.min(message.frames, 120); return;
+              replayIncoming = replayPaint = Math.min(message.frames, 120);
+              // A short replay is no burst. For a long one, start from a new keyframe instead.
+              dropReplay = message.frames > 5 && options.skipReplay();
+              if (dropReplay) { keyAskedAt = Date.now(); ws.send(JSON.stringify({ type: "keyframe" })); }
+              return;
             }
             if (message.type === "clipboard" && typeof message.text === "string") onClipboard?.({ text: message.text, at: Date.now() });
             return;
@@ -425,6 +663,11 @@ export function createPhoneVideoConnection(options: VideoConnectionOptions) {
             return;
           }
           staleSince = 0;
+          if (replay && dropReplay) { needKey = true; return; }
+          // The runner ignores a keyframe request within 500 ms of another one (RESET_GAP_MS): ask again.
+          if (dropReplay && needKey && !packet.key && Date.now() - keyAskedAt >= 1000) {
+            keyAskedAt = Date.now(); ws.send(JSON.stringify({ type: "keyframe" }));
+          }
           if (decoder!.state !== "configured" || (needKey && !packet.key)) return;
           if (!replay && decoder!.decodeQueueSize > 5) {
             // The decoder is behind. Before, this closed the socket at once, so the viewer saw a
@@ -432,7 +675,9 @@ export function createPhoneVideoConnection(options: VideoConnectionOptions) {
             // frames need the frames before them) and ask the runner for one. Only when it falls
             // behind again within 10 s is the device too slow for this quality: then reconnect
             // as before, with saver quality on "auto".
-            if (Date.now() - skippedAt > 10_000) {
+            // A waiting direct session never reconnects for this: the user sees Vercel, so it has time to
+            // ask again. Before, 3 of 12 test runs stayed on Vercel because the replay burst filled the queue.
+            if (Date.now() - skippedAt > 10_000 || options.waiting()) {
               skippedAt = Date.now(); needKey = true;
               ws.send(JSON.stringify({ type: "keyframe" }));
               return;
@@ -462,7 +707,8 @@ export function createPhoneVideoConnection(options: VideoConnectionOptions) {
     }
   }
   const resume = () => {
-    if (document.hidden || state === "disposed") return;
+    // A window focus must not restart a direct socket that waits to open.
+    if (document.hidden || state === "disposed" || options.waiting()) return;
     clearTimeout(hiddenTimer);
     // A window change while the stream still delivers frames needs no reconnect.
     if (state === "streaming" && socket?.readyState === WebSocket.OPEN) { dropHeld(); return; }

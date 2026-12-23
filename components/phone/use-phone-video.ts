@@ -45,6 +45,7 @@ export function usePhoneVideo(id: string, live: boolean, quality: string, canvas
       onOpen: () => { recorder.streamStarted(); setStarting(true); },
       onPacket(packet) { if (recorder.observe(packet)) setRecordingFull(true); },
       onAudio(packet) { audio.current?.push(packet); },
+      canMove: () => !recorder.active(),
       onFrame(frame) {
         const element = canvas.current;
         if (!element) return false;
