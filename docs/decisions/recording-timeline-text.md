@@ -1,6 +1,6 @@
 # Recording timeline: 12 fixed labels, replaced by real screen text (December 2026)
 
-Status: decided on 22 December 2026, built for PR 73 and tested on a real Emuly phone on 23 December 2026 (runner 104). The build plan is `docs/recording-timeline-text-plan.md`.
+Status: decided on 22 December 2026, built for PR 73. Runner 104 was tested on a real Emuly phone on 23 December 2026 and had wrong lines; see "Wrong lines that the video showed" for the fixes in runner 110. The build plan is `docs/recording-timeline-text-plan.md`.
 
 ## What we built first
 The first timeline (PR 73, runner versions 97 and 98) logged screen changes for agents. It wrote text only if the
@@ -53,20 +53,63 @@ Unit tests passed, but real apps showed more faults. All of these are fixed:
 | Web login, React to-do | Chrome drew a change up to 0.95 s after the log row, so `frame --event` showed the old page | Take the picture up to 1 s later, but before the next row (runner 106, unit tests only) |
 | Calculator | Late video frames moved the log time by up to 1 s | The frame with the shortest delay sets the clock |
 
-## Result on the real phone
-Seven apps, one scripted run each: Calculator, Settings, Clock, a web login, a React to-do page, LocalSend (Flutter)
-and Joplin (React Native). The log had the main change of every step. We compared it with the video frames. The typed
-email, password and to-do text were not in any log.
+## Wrong lines that the video showed
+We first wrote here that the log agreed with the video. That was not true. A video with the log next to it (runner 104)
+showed wrong lines. We then saved the raw screen reads on the phone and found these causes:
+
+| What the log said | Cause | Fix (runner 110) |
+|---|---|---|
+| Calculator: ten keys removed and added again. The keys never left | The app stopped answering in the middle of a read. Android then returned `null` for each control that it had not fetched yet, and the reader skipped them | `UiReader.java` sees that the parent is gone, reads again, and marks a tree that stays incomplete (`lost="true"`). The timeline never uses such a tree |
+| React to-do: the title and the input field removed and added again | The same. Also: Chrome turns its page off after 5 s, and after a wake-up it can leave out parts of the page, such as the items of a list | A recording wakes the page every 3 s, so it does not turn off |
+| React to-do: "2 items left!" is not in the log | One read took 1.6 s, and the text came and went in that time | Not possible to read. The gap row now has `from_s`: from this time on, nobody looked |
+| Joplin: items of a closed side menu | The app draws the menu below the page, and Android calls it visible | Leave out a layer when its texts lie under the texts of a layer drawn later (`coveredNodes`) |
+| Joplin: buttons of the page before | The app keeps the closed page at a height of 1 px | Leave out boxes thinner than 4 px |
+| Joplin: note text that the video never showed | The app told Android its text, but the web view had not drawn it when Back closed it | Not possible to know from the screen tree. Known limit |
+
+A separate review of the code then found more faults, each shown with a small script. These are fixed too:
+- Typed text could stay in the log after a Backspace, when only a part of it was shown, or when it was very long.
+- One-time codes such as `G-482913` and `OTP:482913` stayed.
+- A change in the same moment as another tool's read could be lost.
+- A held text (a control that changes often) could be missing before its control closed, or could be linked to the next tap.
+- The second of two gaps with the same reason had no row.
+- `frame --event` could show the next screen. Rows now have `from_s`, the time of the first picture that can show the change.
+- A reader that cannot start was started again for each sample.
+
+## Result
+The tests in `lib/phone/timeline-captured.test.ts` use the screens that the phone gave. With the old code, four of the
+five fail. The fifth one checks that a real removal stays in the log, and it passes with both.
+
+On the phone, 23 December 2026:
+
+| Check | Runner | Result |
+|---|---|---|
+| Calculator, 2 recordings with 9 key taps | 109 | All text changes agree with the video. No key was removed |
+| Joplin, side menu closed and open | 108 | The closed menu is not in the list page log. The open one is |
+| React to-do, 1 full recording | 109 | Title and input field still removed and added once: the sleep of Chrome. Fixed in 110 |
+| Chrome page with a wake every 3 s, 21 s | probe | The page stayed complete. Without it, 1 of 2 wake-ups left out an item |
+| Install of Bluesky 1.139.1 | 106 | Installed |
+
+**Not done yet:** the test accounts had no Codespaces hours left. So runner 110 did not run on a phone. The seven apps, the
+speed and `frame --event` in Chrome are not measured again. Joplin's search page is checked only with the captured screen.
+
+The last speed numbers are from runner 104, before these fixes:
 
 | Speed on the same phone | Video only | With timeline |
 |---|---|---|
 | Foreground UI read, p50 / p95 (25 each) | 1135 / 1437 ms | 1059 / 1241 ms |
 | Stop 0.7 s after a tap, median (19 and 18) | 156 ms | 294 ms |
 
-The stop is slower because it waits up to 250 ms for the last change. This is over the planned limit of 50 ms. Memory
-grew by 0.58 MiB in a 2-minute local test.
+The stop is slower because it waits up to 250 ms for the last change. This is over the planned limit of 50 ms.
 
-Known limits: on a busy phone the reader is slow, and the log then has gaps. Two typed texts both show as `[typed]`.
+## Known limits
+- An app can tell Android its new screen before it draws it. The row is then earlier than the picture, up to about 1 s
+  at an app start. If the page closes before that, the video never shows it.
+- On a busy phone one read can take over 1 s. What comes and goes in that time is only in the video. The gap row says
+  from when (`from_s`).
+- A covered layer is found only when the page above has some text over it, or had it before in the same recording.
+- A web page that is already asleep when the recording starts can miss parts after the first wake-up.
+- Text that the user edits in the middle, with the arrow keys, is known only in its pieces.
+- Two typed texts both show as `[typed]`.
 
 ## Risk that stays
 Rules cannot find all private data. A person's name or a chat message can appear in the log. That is why the log
@@ -81,6 +124,8 @@ stays opt-in and why `--no-text` exists.
 | An AI model writes a summary | It adds cost, delay and possible errors |
 
 ## Lesson
+Put the video next to the log and check each line. A log that reads well can still be wrong.
+
 Test a feature for agents on real apps, not only on sample text that matches the code. Get a correctness review of
 each PR before the merge, and compare the result with the goal of the plan.
 

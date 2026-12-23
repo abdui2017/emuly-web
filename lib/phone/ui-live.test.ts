@@ -363,3 +363,38 @@ test("a waiting recording sample reads the screen itself when the foreground rea
   assert.ok(performance.now() - started < 300, "it does not wait for the full sharing time");
   await live.close();
 });
+
+test("a shared read that is older than the newest picture is read once more", async () => {
+  const { live, state } = phone(() => "Loading", { inputAt: () => -Infinity });
+  state.videoAt = 0;
+  await live.read();
+  assert.equal((await live.sample() as { stale?: boolean }).stale, false);
+  await live.read();
+  state.videoAt = state.now; // The picture changed after that read started.
+  assert.equal((await live.sample() as { stale?: boolean }).stale, true);
+  await live.close();
+});
+
+test("a reader that does not start is not started again for each sample", async () => {
+  const { live, state } = phone(() => "Sign in");
+  state.failOpen = true;
+  let opened = 0;
+  for (let i = 0; i < 10; i++) { await live.sample().catch((error: { start?: boolean }) => { if (error.start) opened++; }); state.now += 300; }
+  assert.equal(opened, 1);
+  await live.close();
+});
+
+test("a recording keeps a web page awake, and stops that when it ends or another app opens", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { live, state } = chrome(() => true);
+  await live.sample();
+  assert.equal(state.wakes, 1);
+  t.mock.timers.tick(6_100);
+  assert.equal(state.wakes, 3, "the page sleeps after 5 s, so each 3 s");
+  const late = live.sample();
+  live.sampleDone(); // The recording ends while a read runs.
+  await late;
+  t.mock.timers.tick(30_000);
+  assert.equal(state.wakes, 3);
+  await live.close();
+});

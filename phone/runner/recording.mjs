@@ -1,5 +1,6 @@
 import { createTimeline, adbAction, pictureTime } from "./timeline.mjs";
 import { planInputText } from "./adb-protocol.mjs";
+import { shellTyped } from "./timeline-text.mjs";
 import { extractFrame } from "./recording-frame.mjs";
 import { EventEmitter } from "node:events";
 import { createWriteStream } from "node:fs";
@@ -10,6 +11,7 @@ import { tmpdir } from "node:os";
 import { createMp4Muxer, HEAD_SIZE, readPacket, restoreMp4Muxer } from "./mp4-mux.mjs";
 
 /** A stop waits at most this long for a UI read of a change that just happened. */
+const isBackspace = key => typeof key === "string" && /^(?:backspace|del)$/i.test(key);
 const SETTLE_MS = 250;
 
 // Screen recording for agents: POST /recording/start, test the app, POST /recording/stop,
@@ -59,9 +61,9 @@ const paths = (dir, id) => {
 
 /**
  * @param {{ attach: (ws: any, quality: string) => void, dir?: string, now?: () => number,
- *   pictureAt?: () => number | undefined, sample?: () => Promise<any>, maxBytes?: number, firstFrameWaitMs?: number, qualities: Record<string, unknown> }} options
+ *   pictureAt?: () => number | undefined, sample?: () => Promise<any>, sampleDone?: () => void, maxBytes?: number, firstFrameWaitMs?: number, qualities: Record<string, unknown> }} options
  */
-export function createRecorder({ attach, sample, pictureAt, dir = tmpdir(), now = Date.now, maxBytes = MAX_FILE_BYTES,
+export function createRecorder({ attach, sample, sampleDone, pictureAt, dir = tmpdir(), now = Date.now, maxBytes = MAX_FILE_BYTES,
   firstFrameWaitMs = FIRST_FRAME_WAIT_MS, qualities }) {
   let current = null;
   /** True while a start runs its first awaits. A second start then gets 409, so no recording runs untracked. */
@@ -165,6 +167,7 @@ export function createRecorder({ attach, sample, pictureAt, dir = tmpdir(), now 
     recording.endedAt = now();
     clearTimeout(recording.timer);
     recording.onDone?.();
+    if (recording.timeline) sampleDone?.();
     recording.done = (async () => {
       const { file, journal, muxer, path } = recording;
       const drain = recording.timeline?.finish().catch(() => {});
@@ -401,13 +404,16 @@ export function createRecorder({ attach, sample, pictureAt, dir = tmpdir(), now 
       if (!owner) return () => {};
       const args = Array.isArray(input) ? input : null;
       const kind = args ? adbAction(args) : ({ "/key": "key", "/tap": "tap", "/swipe": "swipe", "/text": "type" })[input];
-      owner.typing(args ? args[0] === "text" ? args[1] : planInputText(args)?.report.typed : input === "/text" ? body.text : undefined);
+      const typed = !args ? [input === "/text" ? body.text : undefined] : args[0] === "text" ? [args[1]] : [planInputText(args)?.report.typed ?? shellTyped(args)].flat();
+      for (const text of typed) owner.typing(text);
+      if (args ? kind === "key" && /^(?:67|KEYCODE_DEL|DEL)$/i.test(args[3]) : input === "/key" && isBackspace(body.key)) owner.erasing();
       const target = kind === "tap" ? owner.target(args ? [Number(args[3]), Number(args[4])] : [body.x, body.y]) : undefined;
       const began = owner.now();
       return () => { if (owner === current?.timeline) owner.action(kind, "adb", target, began); };
     },
-    control: ({ type, action, text }) => {
+    control: ({ type, action, text, key }) => {
       if (type === "paste" || type === "text") current?.timeline?.typing(text);
+      if (type === "key" && action !== "up" && isBackspace(key)) current?.timeline?.erasing();
       if (type === "touch" && action === "down") current?.timeline?.action("touch", "stream");
       if (type === "key" && action !== "up") current?.timeline?.action("key", "stream");
       if (type === "paste" || type === "text") current?.timeline?.action("type", "stream");

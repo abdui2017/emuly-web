@@ -14,6 +14,8 @@ const ROOT_RETRY_MS = 70, ROOT_TRIES = 10;
 const BUSY_RETRY_MS = 300, BUSY_TRIES = 4, WEB_TRIES = 12;
 /** An app that draws its screen again can have almost no controls for a moment. Look again this soon. */
 const BLANK_RETRY_MS = 120;
+/** An app can keep a closed page at a height of 1 px (React Native). A box this thin shows no text. */
+const THIN_PX = 4;
 /** After this long without a good read, the log has a gap. */
 const BLIND_MS = 1500;
 /** The video clock is checked again over this long. */
@@ -68,7 +70,8 @@ export function project(tree, { text: withText = true, typed = null } = {}) {
       state: STATES.filter(flag => flags.includes(flag)) });
     const clickable = flags.includes("clickable");
     const plain = role === "View" || role === "ImageView";
-    const shown = Boolean(item.text || item.desc || speaking.has(role) || !plain && item.state);
+    const thin = node.bounds && Math.min(node.bounds[2] - node.bounds[0], node.bounds[3] - node.bounds[1]) < THIN_PX;
+    const shown = !thin && Boolean(item.text || item.desc || speaking.has(role) || !plain && item.state);
     return { item, sig: JSON.stringify(item), owner: JSON.stringify([tree.package, role, item.id]), bounds: node.bounds ?? [0, 0, 0, 0], clickable, shown };
   });
   // A plain box with only an id is layout. Keep one that takes taps, when no text in it says what it is.
@@ -145,8 +148,8 @@ function replaced(previous, next) {
   const gone = difference(before, now).length;
   return gone >= 8 && gone > before.length / 2 ? { blank: now.length < Math.max(4, before.length / 4) } : null;
 }
-/** The event between two screens, or undefined. `quiet` can hold back the text change of a control for now. */
-export function diff(previous, next, quiet = () => false) {
+/** The event between two screens, or undefined. `quiet` can hold back the text change of a control for now: `held` then gets it, with its old row. */
+export function diff(previous, next, quiet = () => false, held = new Map()) {
   const now = next.filter(row => row.shown);
   // For a new page, what it shows says more than a list of what went away.
   if (!previous || replaced(previous, next)) return whole(now);
@@ -156,8 +159,7 @@ export function diff(previous, next, quiet = () => false) {
   for (const pair of pairs(before, now, added, removed)) {
     const changes = updates(pair);
     if (changes.every(change => ["text", "desc"].includes(change.field)) && quiet(pair[1])) {
-      // Keep the old text as what the log knows. The next event then has the full change.
-      Object.assign(pair[1], { item: pair[0].item, sig: pair[0].sig });
+      held.set(pair[1], pair[0]);
     } else updated.push(...changes);
   }
   if (added.length || removed.length || updated.length) return { kind: "change", added: items(added.slice(0, MAX_CHANGES)), removed: items(removed.slice(0, MAX_CHANGES)),
@@ -201,8 +203,8 @@ export function createTimeline({ path, sample, text = true, clock = () => perfor
   let stream, pending = "", bytes = 0, flushTimer, sealed = false, partial = false, dropped = 0;
   // time = clock() + lead. The frame with the shortest delay gives the lead, because a late frame says nothing about now.
   let lead, leadWindow, blindSince, lastAction, lastBegan = Infinity, previous, timer, dirtyAt, reading = false, nextRead = 0, lastChange;
-  let gaps = 0, misses = 0, rootTries = 0, busyTries = 0, busyReason, blockedUntil = 0, running, lastPicture;
-  let screen = [], screenAt = -Infinity, held = false, recheck, blank;
+  let gaps = 0, misses = 0, blankAt = 0, rootTries = 0, busyTries = 0, busyReason, blockedUntil = 0, running, lastPicture;
+  let screen = [], screenAt = -Infinity, held, recheck, blank, changedAt, readAfterGap = true;
   const typed = createTyped(), writtenAt = new Map();
   const time = () => Math.max(rows.at(-1)?.t_s ?? 0, Math.round(clock() + lead) / 1000);
   const fail = () => { partial = true; sealed = true; clearTimeout(timer); clearTimeout(recheck); clearTimeout(flushTimer); typed.clear(); };
@@ -239,9 +241,22 @@ export function createTimeline({ path, sample, text = true, clock = () => perfor
   }
   /** With `keep`, the last screen that we read is still a good one to compare with. */
   function gap(reason, keep = false) {
+    // The screen between from_s and this row was not read: what came and went there is only in the video.
+    const from = blindSince === undefined || ["clock_shift", "storage_limit"].includes(reason) ? undefined : Math.min(time(), Math.max(0, Math.round(blindSince + lead) / 1000));
     misses++;
-    if (!keep) { previous = lastAction = blindSince = blank = undefined; screen = []; }
-    if (rows.at(-1)?.reason !== reason) append({ kind: "gap", reason });
+    if (!keep && reason !== "storage_limit") release();
+    if (!keep) { previous = lastAction = blindSince = blank = held = undefined; screen = []; }
+    if (rows.at(-1)?.reason !== reason || readAfterGap) append({ kind: "gap", reason, ...(from === undefined ? {} : { from_s: from }) });
+    readAfterGap = false;
+  }
+  /** The held texts, as they were at the last read. Before a row that ends their control, or that did not cause them. */
+  function release() {
+    if (!held) return;
+    const { rows: latest, at, from, cause } = held;
+    held = undefined;
+    const event = diff(previous, latest);
+    previous = latest;
+    write(event && { ...event, t_s: Math.max(rows.at(-1)?.t_s ?? 0, at), ...from }, cause);
   }
   function write(event, cause) {
     if (!event) return;
@@ -256,7 +271,8 @@ export function createTimeline({ path, sample, text = true, clock = () => perfor
     timer = dirtyAt = undefined;
     reading = true;
     nextRead = clock() + 250;
-    const action = lastAction, startedAt = clock();
+    const action = lastAction, startedAt = clock(), changed = changedAt;
+    changedAt = undefined;
     blindSince ??= startedAt;
     try {
       const tree = await sample();
@@ -265,6 +281,8 @@ export function createTimeline({ path, sample, text = true, clock = () => perfor
       rootTries = busyTries = 0;
       const next = project(tree, { text, typed: typed.pattern });
       if (!last && !blank && previous && replaced(previous, next)?.blank) {
+        blankAt = time();
+        changedAt = changed ?? changedAt;
         blank = next; // It can be a page that is still opening. Read it once more.
         dirtyAt ??= clock();
         nextRead = clock() + BLANK_RETRY_MS;
@@ -272,34 +290,44 @@ export function createTimeline({ path, sample, text = true, clock = () => perfor
       }
       blank = undefined;
       const at = screenAt = clock();
-      held = false;
-      const event = diff(previous, next, row => {
+      const quiet = row => {
         // A control that keeps changing waits, but not after a new action.
         const key = row.item.id ? row.owner : `${row.owner} ${row.bounds[0] + row.bounds[2]} ${row.bounds[1]}`;
         const written = writtenAt.get(key), same = written !== undefined && written.action === action, ago = at - written?.at;
-        if (!last && same && written.count >= TEXT_FREE && ago < TEXT_EVERY_MS) return held = true;
+        if (!last && same && written.count >= TEXT_FREE && ago < TEXT_EVERY_MS) return true;
         if (writtenAt.size > 512) writtenAt.clear();
         writtenAt.set(key, { at, action, count: same && ago < 2 * TEXT_EVERY_MS ? written.count + 1 : 1 });
         return false;
-      });
+      };
+      // A picture can show the change from here on.
+      const from = changed === undefined ? {} : { from_s: Math.min(time(), Math.max(0, Math.round(changed + lead) / 1000)) };
+      let waiting = new Map(), event = diff(previous, next, quiet, waiting);
+      if (held && event && (event.kind === "screen" || event.removed.length)) { release(); waiting = new Map(); event = diff(previous, next, quiet, waiting); }
       // Screens can come and go while the reads are slow or fail. Say so.
       if (at - blindSince > BLIND_MS) gap("reader_busy", true);
       blindSince = undefined;
       clearTimeout(recheck);
-      if (held) recheck = setTimeout(dirty, TEXT_EVERY_MS);
-      previous = screen = next;
+      if (waiting.size) recheck = setTimeout(dirty, TEXT_EVERY_MS);
+      // The log knows the old text of a held control. The next event then has the full change.
+      previous = waiting.size ? next.map(row => waiting.has(row) ? { ...row, item: waiting.get(row).item, sig: waiting.get(row).sig } : row) : next;
+      screen = next;
+      readAfterGap = true;
       // An action gets its row when its command ends. A read that started after the command shows its result.
-      write(event, action === lastAction || lastBegan <= startedAt ? lastAction : undefined);
+      const cause = action === lastAction || lastBegan <= startedAt ? lastAction : undefined;
+      write(event && { ...event, ...from }, cause);
+      held = waiting.size ? { rows: next, at: time(), from, cause } : undefined;
+      if (tree.stale) dirtyAt ??= clock();
     } catch (error) {
       if (sealed) return;
+      changedAt = changed ?? changedAt;
       // Look again even if Android has already stopped sending frames.
-      const noRoot = error?.message === "UI reader: IllegalStateException";
+      const noRoot = error?.lost || error?.message === "UI reader: IllegalStateException";
       if (noRoot && ++rootTries < ROOT_TRIES) {
         dirtyAt ??= clock();
         return;
       }
       rootTries = 0;
-      busyReason = noRoot ? "no_window" : error?.reason === "accessibility" ? "accessibility" : error?.reason === "web" ? "web_page" : "reader_busy";
+      busyReason = error?.lost ? "reader_busy" : noRoot ? "no_window" : error?.reason === "accessibility" ? "accessibility" : error?.reason === "web" ? "web_page" : "reader_busy";
       if (["reader_busy", "web_page"].includes(busyReason) && ++busyTries < (busyReason === "web_page" ? WEB_TRIES : BUSY_TRIES)) {
         nextRead = clock() + BUSY_RETRY_MS;
         if (busyReason === "reader_busy") blockedUntil = nextRead;
@@ -364,7 +392,10 @@ export function createTimeline({ path, sample, text = true, clock = () => perfor
       if (lost > 500) { lastAction = undefined; gap("clock_shift", true); }
       leadWindow = undefined;
     }
-    if (picture === undefined || picture !== lastPicture) dirty();
+    if (picture === undefined || picture !== lastPicture) {
+      changedAt ??= clock();
+      dirty();
+    }
     lastPicture = picture;
   }
   /** The control at a point. Ask before the tap runs: after it, the screen can be another one. */
@@ -382,8 +413,10 @@ export function createTimeline({ path, sample, text = true, clock = () => perfor
   function action(kind, source = "adb", at, began = clock()) {
     if (!["tap","swipe","key","type","touch"].includes(kind)) return;
     if (kind !== "type") typed.end();
+    release(); // It changed before this action.
     if (blank?.some(row => row.shown)) { // This action can close the page before the second read.
-      write(diff(previous, blank), lastAction);
+      const event = diff(previous, blank);
+      write(event && { ...event, t_s: blankAt }, lastAction); // Reads can hang since then.
       previous = blank;
     }
     blank = undefined;
@@ -394,6 +427,8 @@ export function createTimeline({ path, sample, text = true, clock = () => perfor
   }
   /** Tell this before the text is typed, so no read can show it first. */
   const typing = value => { if (!sealed) typed.add(value); };
+  /** Backspace. */
+  const erasing = () => { if (!sealed) typed.erase(); };
   async function finish() {
     if (busyTries) gap(busyReason); // The last read failed, and no later one came.
     sealed = true;
@@ -464,7 +499,7 @@ export function createTimeline({ path, sample, text = true, clock = () => perfor
     if (result.next_after === null) delete result.last_change;
     return result;
   }
-  return { video, action, now: clock, target, typing, settle, finish, restore, trim, status, page, event: seq => rows[seq - 1], after: seq => rows.slice(seq) };
+  return { video, action, now: clock, target, typing, erasing, settle, finish, restore, trim, status, page, event: seq => rows[seq - 1], after: seq => rows.slice(seq) };
 }
 
 const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -480,17 +515,21 @@ const isList = (value, check) => Array.isArray(value) && value.every(item => che
 
 /** An app tells its new text before it draws it. On a busy phone, Chrome drew it up to 0.95 s later. */
 const DRAW_S = 1;
-/** The video time that shows a row: after the app drew it, and before the next row. */
+/** Just before the first picture of the next change. */
+const BEFORE_S = 0.02;
+/** The video time that shows a row: after the app drew it, and before the picture changes again (from_s of the next row). */
 export function pictureTime(row, later, end) {
   if (row.kind !== "screen" && row.kind !== "change") return row.t_s;
   const next = later.find(item => item.kind !== "gap");
-  return Math.max(row.t_s, Math.min(row.t_s + DRAW_S, next?.t_s ?? end, end));
+  const limit = next?.from_s === undefined ? next?.t_s ?? end : next.from_s - BEFORE_S;
+  return Math.round(Math.max(Math.min(row.from_s ?? row.t_s, row.t_s), Math.min(row.t_s + DRAW_S, limit, end)) * 1000) / 1000;
 }
 
 /** Rows come back from a file in the codespace, so check them as input. */
 function validRow(row, rows) {
   if (!isRecord(row) || row.seq !== rows.length + 1 || !Number.isFinite(row.t_s) || row.t_s < (rows.at(-1)?.t_s ?? 0)) return false;
   if (row.after !== undefined && (!Number.isSafeInteger(row.after) || rows[row.after - 1]?.kind !== "action")) return false;
+  if (row.from_s !== undefined && !(Number.isFinite(row.from_s) && row.from_s >= 0 && row.from_s <= row.t_s && row.kind !== "action")) return false;
   if (row.omitted !== undefined && !Number.isSafeInteger(row.omitted)) return false;
   if (row.action !== undefined && !["type","tap","key","swipe","touch"].includes(row.action)) return false;
   const kinds = {
@@ -502,5 +541,5 @@ function validRow(row, rows) {
   };
   if (typeof row.kind !== "string" || !Object.hasOwn(kinds, row.kind)) return false;
   const { keys, ok } = kinds[row.kind];
-  return Object.keys(row).every(key => ["seq","kind","t_s","after","action","omitted", ...keys].includes(key)) && ok();
+  return Object.keys(row).every(key => ["seq","kind","t_s","from_s","after","action","omitted", ...keys].includes(key)) && ok();
 }

@@ -386,4 +386,53 @@ test("the picture of a change is taken after the app drew it, and before the nex
   assert.equal(pictureTime(change, [], 5.4), 5.4);
   assert.equal(pictureTime(change, [{ kind: "gap", t_s: 5.1 }, { kind: "action", t_s: 5.3 }], 20), 5.3);
   assert.equal(pictureTime({ kind: "action", t_s: 5 }, [], 20), 5);
+  // The next screen is drawn before its row is written: that picture is not the one of this row.
+  assert.equal(pictureTime(change, [{ kind: "change", t_s: 5.9, from_s: 5.3 }], 20), 5.28);
+  assert.equal(pictureTime({ ...change, from_s: 4.6 }, [{ kind: "change", t_s: 5.4, from_s: 4.9 }], 20), 4.88);
+});
+
+/** A recording with a clock that the test moves. Each step is a new picture; the read of it takes `reads` ms. */
+async function steps(t: { after: (work: () => Promise<void>) => void }, list: { at: number, nodes: any[], takes?: number, tap?: number }[]) {
+  let now = 0, step = list[0]!;
+  const log = createTimeline({ path: join(await folder(t), "log"), clock: () => now, sample: async () => { now += step.takes ?? 0; return { nodes: step.nodes }; } });
+  for (step of list) {
+    now = Math.max(now, step.at);
+    if (step.tap !== undefined) log.action("tap");
+    else log.video(now, step.at);
+    await new Promise(resolve => setTimeout(resolve, 150));
+  }
+  await log.finish();
+  return log.page(0, 50, 32768).events as (Row & { t_s: number, from_s?: number, reason?: string })[];
+}
+const label = (text: string) => ({ class: "TextView", text, id: "a:id/status", bounds: at(0) });
+
+test("a held text is in the log before its control goes away and before the next tap", async t => {
+  const other = { class: "Button", text: "Other", bounds: at(200) };
+  const quick = ["S0", "S1", "S2", "S3", "Failed"].map((text, i) => ({ at: i * 300, nodes: [label(text), other] }));
+  const closed = await steps(t, [...quick, { at: 1500, nodes: [other] }]);
+  assert.deepEqual(closed.slice(-2).map(row => row.updated?.[0].value ?? row.removed!.map(item => item.text)), ["Failed", ["Failed"]]);
+  const tapped = await steps(t, [...quick, { at: 1500, nodes: quick[4]!.nodes, tap: 1 }]);
+  const failed = tapped.find(row => row.updated?.[0].value === "Failed")!;
+  assert.equal(failed.after, undefined, "the tap came later");
+  assert.equal(tapped.at(-1)!.kind, "action");
+});
+
+test("each slow read gives its own gap, with the time from which nobody looked", async t => {
+  const nodes = [label("Same")];
+  const rows = await steps(t, [{ at: 0, nodes }, { at: 10_000, nodes, takes: 3000 }, { at: 20_000, nodes }, { at: 60_000, nodes, takes: 3000 }]);
+  assert.deepEqual(rows.slice(1).map(row => [row.kind, row.reason, row.from_s, row.t_s]), [["gap", "reader_busy", 10, 13], ["gap", "reader_busy", 60, 63]]);
+});
+
+test("an almost empty page keeps the time of its read when the app hangs after it", async t => {
+  const keys = Array.from({ length: 20 }, (_, i) => ({ class: "Button", text: "Key " + i, bounds: at(i * 50) }));
+  let now = 0, reads = 0;
+  const log = createTimeline({ path: join(await folder(t), "log"), clock: () => now, sample: async () => {
+    if (++reads > 2) return new Promise(() => {}); // The app hangs.
+    return { nodes: reads === 1 ? keys : [{ class: "Button", text: "Back", bounds: at(0) }] };
+  } });
+  for (const time of [0, 1000]) { now = time; log.video(now, now); await new Promise(resolve => setTimeout(resolve, 150)); }
+  now = 8000;
+  log.action("key");
+  await log.finish();
+  assert.deepEqual((log.page(0, 9, 8192).events as { kind: string, t_s: number }[]).map(row => [row.kind, row.t_s]), [["screen", 0], ["screen", 1], ["action", 8]]);
 });

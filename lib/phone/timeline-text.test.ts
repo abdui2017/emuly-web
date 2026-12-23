@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createTyped, hasCodeWord, isDigit, isSafeText, MAX_TEXT, safeId, safeText } from "../../phone/runner/timeline-text.mjs";
+import { createTyped, hasCodeWord, isDigit, isSafeText, MAX_TEXT, safeId, safeText, shellTyped } from "../../phone/runner/timeline-text.mjs";
 
 test("useful test results stay as they are, in any language", () => {
   for (const text of ["Add to cart", "$4,855", "2026", "Order 48213", "3 of 12", "10:45", "22/12/2026", "v1.3.32", "Total: ₹1,24,999.00",
@@ -21,10 +21,12 @@ test("secrets are hidden and the words around them stay", () => {
   ]) assert.equal(safeText(text), expected);
   assert.equal(safeText("Your code is 482913", { codes: true }), "Your code is [code]");
   assert.equal(safeText("482 913", { codes: true }), "[code]");
+  assert.equal(safeText("G-482913 is your Google code", { codes: true }), "G-[code] is your Google code");
+  assert.equal(safeText("OTP:482913", { codes: true }), "OTP:[code]");
 });
 
 test("a screen with a code word is found, also from a control id", () => {
-  for (const text of ["Enter the OTP", "otp_input", "Verification", "Your PIN", "验证码", "ओटीपी"]) assert.ok(hasCodeWord(text), text);
+  for (const text of ["Enter the OTP", "otp_input", "Verification", "Your PIN", "Backup codes", "pinEntry", "verificationCode", "验证码", "ओटीपी"]) assert.ok(hasCodeWord(text), text);
   for (const text of ["Shopping", "Barcode", "Spinner", "Decode", undefined]) assert.ok(!hasCodeWord(text), String(text));
   assert.ok(isDigit("7") && isDigit("7 PQRS") && isDigit("0 +"));
   assert.ok(!isDigit("12") && !isDigit("7 days"));
@@ -68,4 +70,33 @@ test("typed text is found again, also when it came letter by letter", () => {
   assert.equal(safeText("cat", { typed: typed.pattern }), "cat", "short words are too common");
   typed.clear();
   assert.equal(safeText("hunter2", { typed: typed.pattern }), "hunter2");
+});
+
+test("typed text is found again after an edit, in part, and in a long message", () => {
+  const typed = createTyped(), log = (text: string) => safeText(text, { typed: typed.pattern });
+  typed.add("hunter3");
+  typed.erase();
+  typed.end(); // The Backspace key itself.
+  typed.add("2");
+  assert.equal(log("Results for hunter2"), "Results for [typed]");
+  assert.equal(log("Results for hunter3"), "Results for [typed]", "the app can still show the text before the edit");
+  assert.equal(log("Results for hunt"), "Results for [typed]", "a read can meet the text while the user types it");
+  assert.equal(log("hunting"), "hunting");
+  typed.end();
+  const message = "My private diary says that I met Alice. ".repeat(80);
+  typed.add(message);
+  typed.end();
+  assert.equal(log(message), "[typed]");
+  assert.equal(log(`You: ${message.slice(0, 30)}…`), "You: [typed]…");
+  typed.add("Settings for the office wifi");
+  typed.end();
+  typed.add("other words");
+  assert.equal(log("Settings"), "Settings", "one word of an older text can be a label");
+});
+
+test("text that a combined shell command types is known", () => {
+  assert.deepEqual(shellTyped(["shell", "input tap 5 5 && input text hunter2"]), ["hunter2"]);
+  assert.deepEqual(shellTyped(["shell", "input", "keyboard", "text", "hunter2"]), ["hunter2"]);
+  assert.deepEqual(shellTyped(["shell", "input -d 0 text 'my%spass'; input text two; input keyevent 66"]), ["my pass", "two"]);
+  assert.deepEqual(shellTyped(["shell", "input tap 5 5"]), []);
 });

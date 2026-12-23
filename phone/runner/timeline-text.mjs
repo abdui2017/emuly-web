@@ -32,9 +32,9 @@ function cut(value, max) {
 /** A text the timeline can hold: used when a log is read back from the disk. */
 export const isSafeText = value => typeof value === "string" && value.length > 0 && value.length <= MAX_TEXT && !UNSAFE.test(value);
 
-const CODE_WORDS = /(?<![\p{L}\p{N}])(?:code|otp|pin|passcode|password|verification|verify|2fa|one[ -]time|código|codigo|kode|कोड|ओटीपी)(?![\p{L}\p{N}])|验证码|驗證碼|認証コード|確認コード|인증/iu;
+const CODE_WORDS = /(?<![\p{L}\p{N}])(?:codes?|otps?|pin|passcodes?|passwords?|verification|verify|2fa|one[ -]time|código|codigo|kode|कोड|ओटीपी)(?![\p{L}\p{N}])|验证码|驗證碼|認証コード|確認コード|인증/iu;
 /** Does the screen ask for or show a one-time code or PIN? Short numbers are hidden there. */
-export const hasCodeWord = value => typeof value === "string" && CODE_WORDS.test(value.slice(0, MAX_INPUT).replaceAll("_", " "));
+export const hasCodeWord = value => typeof value === "string" && CODE_WORDS.test(value.slice(0, MAX_INPUT).replaceAll("_", " ").replace(/(\p{Ll})(?=\p{Lu})/gu, "$1 "));
 /** A key of a PIN pad, or one box of a code: "7", or "7 PQRS". */
 export const isDigit = value => typeof value === "string" && /^\d(?:\s*[A-Z]{2,4}|\s*\+)?$/.test(value.trim());
 
@@ -60,17 +60,15 @@ const PHONES = [
   /(?<![\w.,$€£₹¥-])\d{5}[\s-]\d{5}(?![\w-])/g,
   /(?<![\w.,$€£₹¥-])\d{10,12}(?![\w-])/g,
 ];
-const CODE = /(?<![\w.,:/$€£₹¥-])(?:\d{4,8}|\d{3}[ -]\d{3})(?![\w:/%-]|[.,]\d)/g;
-
-const escape = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const CODE = /(?<![\w.,/$€£₹¥]|\d[:-])(?:\d{4,8}|\d{3}[ -]\d{3})(?![\w:/%-]|[.,]\d)/g;
 
 /**
  * @param {string} value
- * @param {{ codes?: boolean, typed?: RegExp | null }} options codes: hide short numbers, see hasCodeWord()
+ * @param {{ codes?: boolean, typed?: ((text: string) => string) | null }} options codes: hide short numbers, see hasCodeWord(). typed: see createTyped()
  */
 function hide(value, { codes = false, typed = null } = {}) {
   let text = value;
-  if (typed) text = text.replace(typed, "[typed]");
+  if (typed) text = typed(text);
   // The user name, password, query and fragment of a URL, also of one without "https://" (an address bar).
   text = text.replace(/\b([a-z][a-z0-9+.-]{1,15}:\/\/)[^\s/@?#]+@/gi, "$1")
     .replace(/((?:\b[a-z][a-z0-9+.-]{1,15}:\/\/|\b(?:[\w-]{1,63}\.){1,6}[a-z]{2,24}(?=[/?#:]))[^\s?#]*)[?#]\S*/gi, "$1");
@@ -93,31 +91,86 @@ export function safeId(value) {
   return cut(hide(clean(value).replace(/^[\w.]+:id\//, "")), MAX_ID) || undefined;
 }
 
+const LETTER = /[\p{L}\p{N}]/u;
+/**
+ * How much of `text` from `at` on is the start of a typed text, up to the end of a word. A screen can show only
+ * a part of it: while the user still types, or in a short preview.
+ */
+function typedLength(text, at, { value, whole, latest }) {
+  let same = 0, word = 0;
+  const boundary = i => i === text.length || !LETTER.test(text[i]) || !LETTER.test(text[i - 1]);
+  while (at + same < text.length && same < value.length && text[at + same].toLowerCase() === value[same].toLowerCase()) {
+    same++;
+    if (boundary(at + same)) word = same;
+  }
+  if (same === value.length && !whole) return text.length - at; // The rest was typed too, but is not kept.
+  // One word of an older text can also be a label of the app.
+  const enough = latest ? MIN_TYPED : Math.max(MIN_TYPED, Math.min(20, value.length / 2));
+  return word >= enough ? word : 0;
+}
+const MIN_TYPED = 4, MAX_TYPED = 100, MAX_TYPED_CHARS = 2000;
+
 /**
  * The text typed during one recording, in memory only. An app can show it again outside the input field.
  * The browser sends one letter at a time, so pieces that follow each other also count as one text.
  */
 export function createTyped() {
-  const MIN = 4, MAX_ENTRIES = 100, MAX_CHARS = 500;
-  let entries = [], open = false, pattern = null;
+  let entries = [], open = null, erased = false, hideTyped;
+  const keep = value => {
+    const text = clean(value);
+    if (text.length < MIN_TYPED || entries.some(entry => entry.value === text)) return;
+    entries.push({ value: text, whole: value.length < MAX_TYPED_CHARS });
+    if (entries.length > MAX_TYPED) entries.shift();
+  };
   return {
     add(value) {
       if (typeof value !== "string" || !value) return;
-      const last = open ? entries.pop() : "";
-      if (last && value.length >= MIN) entries.push(last);
-      entries.push((last + value).slice(-MAX_CHARS));
-      if (last && value.length >= MIN) entries.push(value.slice(0, MAX_CHARS));
-      if (entries.length > MAX_ENTRIES) entries = entries.slice(-MAX_ENTRIES);
-      open = true;
-      pattern = undefined;
+      if (open) keep(value); // It can also be a text of its own.
+      open = ((open ?? "") + value).slice(0, MAX_TYPED_CHARS);
+      hideTyped = undefined;
+    },
+    /** Backspace: the text goes on without its last character. Call end() for the key after it, as for each key. */
+    erase() {
+      erased = true;
+      if (!open) return;
+      keep(open);
+      open = open.slice(0, -1);
+      hideTyped = undefined;
     },
     /** A tap or a key: the next text is a new one. */
-    end() { open = false; },
-    clear() { entries = []; open = false; pattern = null; },
+    end() {
+      if (erased) { erased = false; return; }
+      if (open) { entries = entries.filter(entry => entry.value !== clean(open)); keep(open); }
+      open = null;
+    },
+    clear() { entries = []; open = null; erased = false; hideTyped = undefined; },
+    /** A function that hides the typed text in a clean text, or null. */
     get pattern() {
-      if (pattern !== undefined) return pattern;
-      const words = [...new Set(entries.map(clean).filter(entry => entry.length >= MIN))].sort((a, b) => b.length - a.length);
-      return pattern = words.length ? new RegExp(`(?<![\\p{L}\\p{N}])(?:${words.map(escape).join("|")})(?![\\p{L}\\p{N}])`, "giu") : null;
+      if (hideTyped !== undefined) return hideTyped;
+      const last = open && clean(open), all = entries.map((entry, i) => ({ ...entry, latest: !last && i === entries.length - 1 }));
+      if (last?.length >= MIN_TYPED) all.push({ value: last, whole: open.length < MAX_TYPED_CHARS, latest: true });
+      if (!all.length) return hideTyped = null;
+      return hideTyped = text => {
+        let result = "";
+        for (let at = 0; at < text.length;) {
+          const starts = at === 0 || !LETTER.test(text[at]) || !LETTER.test(text[at - 1]);
+          const length = starts ? Math.max(...all.map(entry => typedLength(text, at, entry))) : 0;
+          result += length ? "[typed]" : text[at];
+          at += length || 1;
+        }
+        return result;
+      };
     },
   };
+}
+
+/**
+ * The words that a shell command types with `input text`, for a command that planInputText() does not know: one with
+ * more commands, or `input keyboard text`. Quotes and escapes are taken off roughly, which is enough to find the text again.
+ * @param {string[]} args adb arguments
+ */
+export function shellTyped(args) {
+  if (args[0] !== "shell") return [];
+  return [...args.slice(1).join(" ").matchAll(/\binput\s+(?:[\w-]+\s+){0,4}?text\s+("[^"]*"|'[^']*'|[^;|&\n]+)/g)]
+    .map(([, value]) => value.trim().replace(/^(["'])(.*)\1$/, "$2").replace(/%s/g, " ").replace(/\\(.)/g, "$1"));
 }

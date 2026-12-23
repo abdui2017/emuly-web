@@ -1189,7 +1189,7 @@ function recordingLine(row) {
   const name = ({ role, text, desc, id, state = [] }) => [role, text && quote(text), desc && quote(desc), id && "#" + id,
     state.length && `(${state.join(", ")})`].filter(Boolean).join(" ");
   const evidence = kind === "action" ? [[row.action, row.target && name(row.target)].filter(Boolean).join(" ")] : kind === "screen" ? row.controls.map(name) :
-    kind === "gap" ? [row.reason] : [
+    kind === "gap" ? [row.reason + (row.from_s === undefined ? "" : ` (not read since ${Number(row.from_s).toFixed(3)})`)] : [
       ...(row.removed ?? []).map(item => "- " + name(item)),
       ...(row.added ?? []).map(item => "+ " + name(item)),
       ...(row.updated ?? []).map(item => `~ ${name(item)} ` + (["text", "desc"].includes(item.field)

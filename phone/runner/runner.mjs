@@ -791,7 +791,7 @@ const scrcpy = createHub({ open: quality => openScrcpy({ adb, ADB, SERIAL, ROOT,
   share: process.env.EMULY_SHARED_STREAM !== "0", onInput: input => { screenChanged(); recorder.control(input); } });
 // Recordings live next to the runner, not in /tmp, so a file survives a runner restart.
 const recorder = createRecorder({ attach: (socket, quality) => scrcpy.attach(socket, quality, { audio: true }), qualities,
-  sample: () => liveUi.sample(), pictureAt: () => scrcpy.lastChangeAt(), dir: join(ROOT, "recordings") });
+  sample: () => liveUi.sample(), sampleDone: () => liveUi.sampleDone(), pictureAt: () => scrcpy.lastChangeAt(), dir: join(ROOT, "recordings") });
 // Finish a recording that a killed runner left without MP4 tables (recording.mjs).
 void recorder.recover();
 // start-runner.sh and a codespace stop send SIGTERM: write the MP4 tables before exit.
