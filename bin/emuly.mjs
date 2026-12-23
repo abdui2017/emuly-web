@@ -6,6 +6,7 @@
 import { parseArgs } from "node:util";
 import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import https from "node:https";
 import { connect, createServer as createNetServer, isIP } from "node:net";
 import { lookup as dnsLookup } from "node:dns";
 import { createHash, randomUUID } from "node:crypto";
@@ -998,6 +999,71 @@ const APP_CHUNK = APK_CHUNK_BYTES;
 // cannot import it. lib/v1-api-spec.test.ts checks that the two stay equal.
 const DIRECT_PUT_MAX = 16 * 1024 * 1024;
 
+/**
+ * PUT to the phone's direct address (<codespace>-8791.app.github.dev). When the network's DNS does not give that
+ * address, this asks Cloudflare's 1.1.1.1 over HTTPS and sends the same request to the address it gives.
+ *
+ * Why: some internet providers refuse *.app.github.dev in DNS (seen on Reliance Jio: "Query refused"). The connection
+ * itself works there. Before this, the whole APK then went through Emuly's relay on Vercel: up to about 0.9 GB in the
+ * transfer report of Dec 2026, and at most 500 MB a day for each account.
+ *
+ * Why nobody gets a worse experience:
+ * - Only a DNS failure starts it. A normal network never contacts 1.1.1.1. A timeout or a reset does not start it,
+ *   because the phone may already have the bytes.
+ * - The 1.1.1.1 question took 49-245 ms (5 runs from India, 23 Dec 2026) and stops after 3 s. One command asks once
+ *   for each host, also when the answer is "no address", so a blocked network does not wait again for each chunk.
+ * - When this fails too, the first error goes to the caller, and the caller uses the relay as before.
+ *
+ * Security: 1.1.1.1 gives only the IP address. TLS still checks the certificate for the host name, so a wrong address
+ * cannot get the ticket or the APK (tested: a name that is not in the certificate gives ERR_TLS_CERT_ALTNAME_INVALID).
+ * Do not turn that check off here. Cloudflare sees the host name and the user's IP address, never the ticket or the APK.
+ *
+ * node:https is used because the built-in fetch cannot take an IP address for a host name, and this CLI has no
+ * dependencies. `emuly stream` does not use this: the built-in WebSocket has the same limit.
+ */
+async function putToPhone(url, init) {
+  const { hostname } = new URL(url);
+  if (!publicAddresses.has(hostname)) {
+    try { return await fetch(url, { ...init, method: "PUT" }); }
+    catch (error) {
+      if (!DNS_FAILURES.has(error?.cause?.code) || !hostname.endsWith(".app.github.dev")) throw error;
+      console.error("emuly install: this network's DNS does not give the phone's direct address. Asking 1.1.1.1.");
+      publicAddresses.set(hostname, await askPublicDns(hostname));
+      if (!publicAddresses.get(hostname).length) throw error;
+    }
+  }
+  const addresses = publicAddresses.get(hostname);
+  if (!addresses.length) throw new Error(`No DNS address for ${hostname}`);
+  return new Promise((resolve, reject) => {
+    const request = https.request(url, { method: "PUT", headers: init.headers, signal: init.signal,
+      lookup: (_host, options, done) => options.all ? done(null, addresses.map(address => ({ address, family: 4 }))) : done(null, addresses[0], 4),
+    }, async reply => {
+      try {
+        const parts = [];
+        for await (const part of reply) parts.push(part);
+        resolve(new Response(parts.length ? Buffer.concat(parts) : null, { status: reply.statusCode }));
+      } catch (error) { reject(error); }
+    });
+    request.on("error", reject);
+    request.end(init.body);
+  });
+}
+
+/** The codes for "DNS gave no address". A refused question gives a different one on each system, so all three count. */
+const DNS_FAILURES = new Set(["ENOTFOUND", "EAI_AGAIN", "EAI_FAIL"]);
+/** Host name to the IPv4 addresses from 1.1.1.1. An empty list means that 1.1.1.1 did not help. */
+const publicAddresses = new Map();
+
+/** The IPv4 addresses of a host from 1.1.1.1. The URL holds an IP address, so it needs no DNS itself. */
+async function askPublicDns(hostname) {
+  try {
+    const response = await fetch(`https://1.1.1.1/dns-query?name=${encodeURIComponent(hostname)}&type=A`,
+      { headers: { accept: "application/dns-json" }, signal: AbortSignal.timeout(3_000) });
+    const { Answer = [] } = await response.json();
+    return Answer.filter(answer => answer.type === 1 && isIP(answer.data) === 4).map(answer => answer.data);
+  } catch { return []; }
+}
+
 /** One APK through the Apps endpoint: 4 MiB chunks through Emuly, then poll until the install ends. */
 async function installByChunks(id, path, bytes, allowDowngrade) {
   const base = `/v1/phones/${id}/app-installs`;
@@ -1014,7 +1080,7 @@ async function installByChunks(id, path, bytes, allowDowngrade) {
       const headers = { "content-type": "application/octet-stream", "x-upload-offset": String(offset), "x-chunk-sha256": createHash("sha256").update(chunk).digest("hex") };
       if (direct) {
         try {
-          const response = await fetch(`${direct.url}/app-installs/${operation.id}/content`, { method: "PUT", body: chunk,
+          const response = await putToPhone(`${direct.url}/app-installs/${operation.id}/content`, { body: chunk,
             headers: { ...headers, authorization: `Emuly-Chunk ${direct.ticket}` }, signal: AbortSignal.timeout(60_000) });
           if (response.ok) { console.error(`emuly install: sent ${Math.min(offset + APP_CHUNK, bytes.length)} of ${bytes.length} bytes (direct)`); continue; }
           console.error(`emuly install: the phone refused a direct chunk (${response.status}). Trying a fresh direct link once, then Emuly.`);
@@ -1112,7 +1178,7 @@ async function install(args) {
   }
   let response;
   try {
-    response = await fetch(ticket.url, { method: "PUT", headers: ticket.headers, body: Buffer.concat(files.map(file => file.bytes)),
+    response = await putToPhone(ticket.url, { headers: ticket.headers, body: Buffer.concat(files.map(file => file.bytes)),
       signal: AbortSignal.timeout(10 * 60_000) });
   } catch (error) {
     // The PUT never reached the phone (app.github.dev is blocked here, for example), so the ticket was not used.
