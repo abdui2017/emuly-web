@@ -79,11 +79,11 @@ export const V1_API_SPEC: readonly RouteSpec[] = [
   // Account.
   { method: "GET", path: "/v1/cli", auth: "none", summary: "Download the emuly CLI (emuly.mjs, Node 22+).", produces: "text/javascript" },
   { method: "GET", path: "/v1/me", auth: "key", summary: "The signed-in account: github_login, name, avatar_url.", docs: PHONES },
-  { method: "POST", path: "/v1/feedback", auth: "key", summary: "Send a bug report or idea to the Emuly team.",
+  { method: "POST", path: "/v1/feedback", auth: "key", summary: "Send a private bug report or idea to the Emuly team. Redact private data and ask the user first.",
     body: [{ name: "title", type: "string", required: true, note: "1 to 200 characters." },
       { name: "body", type: "string", note: "Up to 10000 characters." },
       { name: "kind", type: "string", values: ["bug", "idea", "other"], note: "Default other." }],
-    example: { title: "Screenshot is slow after boot", body: "First call takes 9 s.", kind: "bug" }, reply: { ok: true, url: "https://emuly.userjot.com/…" } },
+    example: { title: "Screenshot is slow after boot", body: "First call takes 9 s.", kind: "bug" }, reply: { sent: true, id: "…" } },
   { method: "GET", path: "/v1/usage", auth: "key", summary: "Estimated core-hours and storage used this month, and the allowance.", docs: PHONES },
   { method: "GET", path: "/v1/settings", auth: "key", summary: "Account settings (no secrets): idle timeout, default machine, agent delete permission.", docs: DELETE },
   { method: "PATCH", path: "/v1/settings", auth: "key", summary: "Change account settings. Dashboard session only: an agent key gets 403 (lib/data/settings-api.ts).",
